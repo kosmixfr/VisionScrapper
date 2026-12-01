@@ -130,8 +130,9 @@ Prépare l'agent sans lancer le navigateur (voir `start`).
 
 - **`screenshot(path=None) -> Image`** : capture la page courante en image PIL. L'enregistre dans `path` si fourni.
 
-- **`observe(full_page=True) -> str`** : capture la page, détecte les éléments et renvoie une description texte pour l'IA.
-  - Par défaut, défile de haut en bas (fenêtre ou conteneur interne) et analyse chaque écran ; les éléments hors cadre sont donc listés, avec des coordonnées de page entière (max `MAX_TILES` écrans, 15 par défaut, variable d'environnement). `full_page=False` n'analyse que l'écran visible.
+- **`observe(full_page=False, **describe_opts) -> str`** : capture la page, détecte les éléments et renvoie une description texte pour l'IA (via `describe(**describe_opts)`).
+  - Par défaut, n'analyse que l'écran visible. `full_page=True` défile de haut en bas (fenêtre ou conteneur interne) et analyse chaque écran ; les éléments hors cadre sont donc listés, avec des coordonnées de page entière (max `MAX_TILES` écrans, 15 par défaut, variable d'environnement).
+  - Mémorise une empreinte de la page (`fingerprint()` : URL, défilement, DOM, texte visible, champs) ; `unchanged(full_page=False)` dit sans capture ni OCR si cette observation est encore valable, `invalidate()` l'oublie (fait par `goto`, `back`, `reload`).
   - `click`, `hover` et `type_text` défilent automatiquement jusqu'à l'élément ; les éléments collés à l'écran (en-tête fixe) sont repérés (`Element.fixed`).
   - Attend le chargement de la page (`_settle`).
   - Remplace `self.elements`. Les numéros `[id]` ne sont valides que jusqu'à la prochaine observation.
@@ -139,7 +140,7 @@ Prépare l'agent sans lancer le navigateur (voir `start`).
   - Sauvegarde `step_NNN.png` dans `log_dir` si défini.
   - Mémorise l'image annotée dans `self.last_annotated`.
 
-- **`describe() -> str`** : renvoie l'URL, le titre et la liste des éléments connus, sans nouvelle capture.
+- **`describe(max_elements=None, offset=0, include_coords=False, max_chars=None, width=80) -> str`** : sans nouvelle capture, renvoie une ligne d'en-tête `URL: … | Titre: … | N éléments (écran visible)` puis une ligne compacte par élément (`Element.short()`, ex. `[7] icon clic 'Connexion'`, texte tronqué à `width`). Liste tous les éléments cliquables et les textes non cliquables distincts (`listed_elements()`), paginée par `max_elements`/`offset` et bornée à `max_chars` ; la dernière ligne donne l'offset de la suite.
 
 - **`find(text) -> Element | None`** : renvoie le premier élément dont le contenu contient `text` (insensible à la casse), ou `None`.
 - **`find_fuzzy(text, cutoff=0.6) -> Element | None`** : recherche floue, pour quand le texte n'est pas exact. Renvoie l'élément le plus ressemblant, si son score atteint `cutoff` (entre 0 et 1), sinon `None`. Ignore la casse et les accents, tolère les fautes de frappe et les mots dans un autre ordre. Un contenu qui contient `text` obtient 1.0.

@@ -83,6 +83,15 @@ class Element:
         tag = "clic" if self.interactive else "    "
         return f"[{self.id}] {self.type:4s} {tag} {self.content.strip()!r} @ {self.center}"
 
+    def short(self, include_coords: bool = False, width: int = 80) -> str:
+        """Ligne compacte, ex. `[7] icon clic 'Connexion'` : texte tronqué à `width` caractères,
+        position `@ (x, y)` seulement si `include_coords`."""
+        text = " ".join(self.content.split())
+        if len(text) > width:
+            text = text[:width - 1] + "…"
+        tag = " clic" if self.interactive else ""
+        return f"[{self.id}] {self.type}{tag} {text!r}" + (f" @ {self.center}" if include_coords else "")
+
 
 class ScreenParser:
     """Charge OmniParser une seule fois et transforme une capture en éléments."""
@@ -357,6 +366,17 @@ _JS_SCROLL_SET = """(y) => {
   s.scrollTo({top: y, behavior: 'instant'});
   return s.scrollTop;
 }"""
+# Empreinte bon marché de ce qui est affiché : URL, défilement, nombre de nœuds, texte visible
+# (innerText ignore le contenu masqué) et valeurs des champs de saisie
+_JS_FINGERPRINT = """() => {
+  const s = document.querySelector('[data-ba-scroller]') || document.scrollingElement || document.documentElement;
+  let t = document.body ? document.body.innerText : '';
+  for (const e of document.querySelectorAll('input,textarea,select')) t += '\\u0001' + (e.value || '');
+  let h = 0;
+  for (let i = 0; i < t.length; i++) h = (Math.imul(h, 31) + t.charCodeAt(i)) | 0;
+  return [location.href, Math.round(s.scrollTop), document.getElementsByTagName('*').length,
+          t.length, h, innerWidth, innerHeight];
+}"""
 
 
 # --------------------------------------------------------------------------- annotation de l'image
@@ -470,6 +490,9 @@ class BrowserAgent:
         self.page_height = 0
         self.truncated = False
         self.modal = False
+        self.full_page = False
+        # (full_page, empreinte de la page) de la dernière observation ; None = à refaire
+        self._obs_key: tuple | None = None
         self._cm = self.browser = self._page = None
         # un seul worker : les modèles GPU ne sont pas appelés en parallèle, seulement en
         # recouvrement avec le défilement/les captures du thread principal
@@ -556,12 +579,13 @@ class BrowserAgent:
             img.save(path)
         return img
 
-    def observe(self, full_page: bool = True) -> str:
+    def observe(self, full_page: bool = False, **describe_opts) -> str:
         """Capture la page, détecte les éléments et renvoie une description texte pour l'IA.
 
-        full_page : si True (défaut), fait défiler la page de haut en bas et analyse chaque écran,
-        pour voir aussi ce qui dépasse sous (ou au-dessus de) la zone visible. Si False, analyse
-        seulement l'écran visible.
+        full_page : si False (défaut), analyse seulement l'écran visible. Si True, fait défiler
+        la page de haut en bas et analyse chaque écran, pour voir aussi ce qui dépasse sous (ou
+        au-dessus de) la zone visible (lent sur les longues pages).
+        describe_opts : options transmises à `describe` (max_elements, offset, include_coords...).
 
         Les coordonnées des éléments sont celles de la page entière ; `click`, `hover` et
         `type_text` font défiler automatiquement jusqu'à l'élément. Remplace `self.elements`
@@ -579,6 +603,8 @@ class BrowserAgent:
         self._settle()
         t_settled = time.perf_counter()
         annotated, self.elements = self._scan(full_page)
+        self.full_page = full_page and not self.modal
+        self._obs_key = (self.full_page, self.fingerprint())
         t_scanned = time.perf_counter()
         self.step += 1
         name = f"step_{self.step:03d}.png"
@@ -589,7 +615,24 @@ class BrowserAgent:
         print(f"[observe] {name if self.log_dir else '(pas de log)'} — {len(self.elements)} éléments "
               f"en {time.perf_counter() - t0:.2f}s (attente page {t_settled - t0:.2f}s, "
               f"analyse {t_scanned - t_settled:.2f}s) ({where})")
-        return self.describe()
+        return self.describe(**describe_opts)
+
+    def fingerprint(self) -> tuple:
+        """Empreinte de l'état affiché (URL, défilement, DOM, texte visible, champs) ; pas de capture."""
+        return tuple(self._evaluate_stable(_JS_FINGERPRINT))
+
+    def unchanged(self, full_page: bool = False) -> bool:
+        """Vrai si la dernière observation est encore valable : page stable et identique, et analyse
+        au moins aussi complète que `full_page` (une analyse de toute la page vaut pour l'écran
+        visible). Ne fait ni capture ni OCR ; les [id] connus restent alors valides."""
+        if self._obs_key is None or (full_page and not self._obs_key[0]):
+            return False
+        self._settle()
+        return self._obs_key[1] == self.fingerprint()
+
+    def invalidate(self):
+        """Oublie l'empreinte de la dernière observation (la prochaine refera une analyse)."""
+        self._obs_key = None
 
     def _evaluate_stable(self, script: str, arg=None, retries: int = 3):
         """`page.evaluate` qui survit à une navigation en cours (page rechargée ou redirigée).
@@ -793,18 +836,65 @@ class BrowserAgent:
             draw.text((x0 + 23, yy), t, fill=(0, 0, 0), font=font)
         return canvas
 
-    def describe(self) -> str:
-        """Texte décrivant la page : URL, titre et liste des éléments connus (sans nouvelle capture)."""
-        vh = self._viewport()[1]
-        head = (f"URL: {self._page.url}\nTitre: {self._page.title()}\n"
-                f"Page : {self.page_height}px de haut (écran visible : {vh}px). Les positions @ (x, y) sont "
-                f"celles de la page entière ; click/hover/type_text défilent tout seuls jusqu'à l'élément."
-                + (f"\nATTENTION : page tronquée après {MAX_TILES} écrans, scroll() puis observe() pour la suite."
-                   if self.truncated else "")
-                + ("\nFenêtre modale ouverte (popup, cookies...) : seul l'écran visible est analysé ; "
-                   "la fermer puis observe() pour voir toute la page." if self.modal else "")
-                + f"\nÉléments ({len(self.elements)}):")
-        return "\n".join([head] + [e.line() for e in self.elements])
+    def listed_elements(self) -> list[Element]:
+        """Éléments utiles à lister : tous les interactifs, et les non-interactifs dont le texte
+        n'est pas déjà apparu (textes identiques dédupliqués, textes vides ignorés). Les ids sont
+        ceux de `self.elements`."""
+        seen, out = set(), []
+        for e in self.elements:
+            if not e.interactive:
+                key = _norm(e.content)
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+            out.append(e)
+        return out
+
+    def describe(self, max_elements: int | None = None, offset: int = 0,
+                 include_coords: bool = False, max_chars: int | None = None, width: int = 80) -> str:
+        """Texte compact décrivant la page (sans nouvelle capture) : une ligne d'en-tête
+        `URL: … | Titre: … | N éléments (écran visible)` puis une ligne par élément utile
+        (voir `listed_elements`), texte tronqué à `width` caractères.
+
+        max_elements : nombre maximal de lignes renvoyées, en-tête et pied compris (None = pas de limite).
+        offset : position dans la liste du premier élément affiché (pagination).
+        include_coords : ajoute `@ (x, y)` (pixels de la page entière) à chaque ligne.
+        max_chars : taille maximale du texte renvoyé ; la liste s'arrête avant de la dépasser.
+        Si la liste est coupée, la dernière ligne indique l'offset à utiliser pour la suite.
+        """
+        title = " ".join((self._page.title() or "").split())
+        if len(title) > width:
+            title = title[:width - 1] + "…"
+        listed = self.listed_elements()
+        scope = f"page entière, {self.page_height}px" if self.full_page else "écran visible"
+        hidden = len(self.elements) - len(listed)
+        head = (f"URL: {self._page.url} | Titre: {title} | {len(self.elements)} éléments ({scope})"
+                + (f", {hidden} textes en double masqués" if hidden else ""))
+        if self.truncated:
+            head += f"\nATTENTION : page tronquée après {MAX_TILES} écrans (scroll puis observe pour la suite)."
+        if self.modal:
+            head += "\nFenêtre modale ouverte : seul l'écran visible est analysé (la fermer puis observe)."
+        offset = max(int(offset), 0)
+        if offset >= len(listed) and listed:
+            return f"{head}\n(aucun élément à partir de offset={offset} ; {len(listed)} au total)"
+        # lignes d'en-tête et ligne de pagination comptent dans max_elements
+        slots = None if max_elements is None else max(int(max_elements) - head.count("\n") - 2, 1)
+        stop = len(listed) if slots is None else min(len(listed), offset + slots)
+        # place réservée à la ligne de pagination éventuelle
+        budget = None if max_chars is None else max_chars - len(head) - 110
+        lines, size, end = [], 0, offset
+        for e in listed[offset:stop]:
+            line = e.short(include_coords, width)
+            if budget is not None and lines and size + len(line) + 1 > budget:
+                break
+            lines.append(line)
+            size += len(line) + 1
+            end += 1
+        out = "\n".join([head] + (lines or ["(aucun élément)"]))
+        if end < len(listed) or offset > 0:
+            more = f", utilise offset={end} pour la suite" if end < len(listed) else ""
+            out += f"\n… ({len(listed)} éléments au total, affichés {offset + 1}–{end}{more})"
+        return out
 
     def find(self, text: str) -> Element | None:
         """Élément dont le contenu contient `text` (insensible à la casse et aux accents).
@@ -842,16 +932,19 @@ class BrowserAgent:
         """Ouvre `url` (https:// ajouté si aucun schéma) et attend le DOM. Renvoie un message."""
         if "://" not in url:
             url = "https://" + url
+        self.invalidate()
         self._page.goto(url, wait_until="domcontentloaded")
         return f"Page ouverte : {self._page.url}"
 
     def back(self) -> str:
         """Revient à la page précédente dans l'historique."""
+        self.invalidate()
         self._page.go_back(wait_until="domcontentloaded")
         return f"Retour : {self._page.url}"
 
     def reload(self) -> str:
         """Recharge la page courante."""
+        self.invalidate()
         self._page.reload(wait_until="domcontentloaded")
         return "Page rechargée"
 
