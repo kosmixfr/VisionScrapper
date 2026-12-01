@@ -18,8 +18,11 @@ from __future__ import annotations
 import asyncio
 import io
 import os
+import re
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from urllib.parse import urljoin
 
 # stdout transporte le protocole MCP : tout print() (browser_agent, OmniParser, torch…) doit
 # aller sur stderr. On garde une copie du vrai stdout pour le transport, puis fd 1 -> stderr
@@ -50,6 +53,10 @@ Boucle de travail :
    rappelle browser_observe() (ou passe observe=true à l'action) avant d'utiliser de nouveaux numéros.
 Pour lire le contenu d'une page (article, résultats), browser_read_text est bien plus rapide qu'observe.
 browser_find(text) cherche un élément par son texte dans la dernière observation.
+browser_links(pattern) liste les liens (texte + href) avec un filtre optionnel : indispensable quand
+les liens ne sont pas visibles à l'écran (menus, documents, sessions...).
+browser_download(url, path) enregistre un fichier (PDF...) avec la session du navigateur : utile
+pour les documents protégés par une connexion, sans quitter la page courante.
 Fermer les popups (cookies…) avant d'observer toute la page."""
 
 mcp = MCPServer("browser-agent", instructions=INSTRUCTIONS)
@@ -206,10 +213,75 @@ async def browser_wait(seconds: float = 1.0, observe: bool = False) -> str:
     return await _run(lambda a: _after(a, a.wait(min(seconds, 30.0)), observe))
 
 
+# @mcp.tool(structured_output=False)
+# async def browser_evaluate(script: str, arg: object = None) -> str:
+#     """Exécute du JavaScript dans la page et renvoie le résultat. Ex. "() => document.title".
+
+#     `arg` est transmis comme unique argument au script, ce qui évite d'injecter des valeurs
+#     dans le code (ex. script="u => fetch(u).then(r => r.text())", arg="https://exemple.fr").
+#     """
+#     return await _run(lambda a: repr(a.evaluate(script, arg)))
+
+
 @mcp.tool(structured_output=False)
-async def browser_evaluate(script: str) -> str:
-    """Exécute du JavaScript dans la page et renvoie le résultat. Ex. "() => document.title"."""
-    return await _run(lambda a: repr(a.evaluate(script)))
+async def browser_links(pattern: str = "", limit: int = 200) -> str:
+    """Liste les liens de la page courante (texte et URL), avec un filtre optionnel.
+
+    pattern : regex insensible à la casse appliquée au texte ET à l'URL (ex. "pdf|document").
+    Contrairement à observe(), voit les liens cachés dans les menus ou hors écran.
+    """
+    def go(a: BrowserAgent):
+        links = a.evaluate(r"""() => Array.from(document.querySelectorAll('a[href]')).map(a => ({
+            text: (a.innerText || a.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 120),
+            href: a.href
+        }))""") or []
+        if pattern:
+            try:
+                rx = re.compile(pattern, re.I)
+            except re.error as e:
+                raise ValueError(f"Regex invalide : {e}") from e
+            links = [link for link in links
+                     if rx.search(link["href"]) or rx.search(link["text"])]
+        lines = [f"[{i}] {link['text']!r} -> {link['href']}"
+                 for i, link in enumerate(links[:limit])]
+        cut = (f"\n… ({len(links)} liens au total, tronqué à {limit})"
+               if len(links) > limit else "")
+        return (f"URL: {a.page.url}\nLiens ({len(links)}) :\n"
+                + ("\n".join(lines) if lines else "(aucun)") + cut)
+    return await _run(go)
+
+
+@mcp.tool(structured_output=False)
+async def browser_download(url: str, path: str, timeout_ms: int = 30000) -> str:
+    """Télécharge une URL et l'enregistre dans `path`, avec la session du navigateur.
+
+    Les cookies du navigateur (y compris HttpOnly) sont envoyés automatiquement : fonctionne
+    pour les fichiers protégés par une connexion (PDF, documents...). Les URL relatives sont
+    résolues contre la page courante, et les dossiers parents sont créés. Le type du fichier
+    est détecté pour signaler une éventuelle page de connexion reçue à la place du document.
+    """
+    def go(a: BrowserAgent):
+        final_url = urljoin(a.page.url, url) if "://" not in url else url
+        target = Path(path).expanduser()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        response = a.page.request.get(final_url, timeout=timeout_ms)
+        body = response.body()
+        head = body[:16].lstrip()
+        if head.startswith(b"%PDF-"):
+            kind = "PDF"
+        elif head.startswith(b"\x89PNG\r\n\x1a\n"):
+            kind = "PNG"
+        elif head.startswith(b"\xff\xd8\xff"):
+            kind = "JPEG"
+        elif head.startswith((b"<html", b"<!DOCTYPE", b"<?xml")):
+            kind = "HTML/XML (probablement une page de connexion ou d'erreur)"
+        else:
+            kind = "binaire"
+        target.write_bytes(body)
+        warning = "" if response.ok else f"\nATTENTION : statut HTTP {response.status}"
+        return (f"Téléchargé {len(body)} octets ({kind}) -> {target}\n"
+                f"URL: {final_url}{warning}")
+    return await _run(go)
 
 
 @mcp.tool(structured_output=False)

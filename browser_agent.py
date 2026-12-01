@@ -9,7 +9,6 @@ Boucle typique :
 """
 from __future__ import annotations
 
-import base64
 import contextlib
 import difflib
 import inspect
@@ -22,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent
@@ -60,6 +60,8 @@ MAX_TILES = int(os.environ.get("MAX_TILES", "15"))
 SETTLE_DELAY = float(os.environ.get("SETTLE_DELAY", "0.15"))
 TILE_WAIT = float(os.environ.get("TILE_WAIT", "0.1"))
 SETTLE_IDLE_MS = int(os.environ.get("SETTLE_IDLE_MS", "1500"))
+# Page considérée stable quand ni le DOM ni le réseau n'ont bougé depuis SETTLE_QUIET_MS (ms)
+SETTLE_QUIET_MS = int(os.environ.get("SETTLE_QUIET_MS", "200"))
 if OCR_ENGINE not in ("easyocr", "paddleocr"):
     raise ValueError(f"OCR_ENGINE invalide : {OCR_ENGINE!r} (attendu : easyocr ou paddleocr)")
 
@@ -85,6 +87,9 @@ class Element:
 class ScreenParser:
     """Charge OmniParser une seule fois et transforme une capture en éléments."""
 
+    # Nombre maximal d'entrées par cache (descriptions d'icônes, lignes de texte OCR)
+    CACHE_SIZE = 8192
+
     def __init__(self, device: str | None = None, box_threshold=BOX_THRESHOLD, iou_threshold=0.1):
         """Charge les modèles OmniParser (YOLO de détection + Florence-2 de description).
 
@@ -95,47 +100,189 @@ class ScreenParser:
         sys.path.insert(0, str(OMNI))
         import torch
         with contextlib.redirect_stdout(io.StringIO()):
-            from util.utils import (check_ocr_box, get_caption_model_processor,
-                                    get_easyocr_reader, get_paddle_ocr,
-                                    get_som_labeled_img, get_yolo_model)
-        self._check_ocr_box = check_ocr_box
-        self._som = get_som_labeled_img
+            from util import utils as omni
+        self._omni = omni
+        self._torch = torch
         self.device = device or DEVICE or ("cuda" if torch.cuda.is_available() else "cpu")
         if self.device == "cuda" and not torch.cuda.is_available():
             raise RuntimeError("device=cuda demandé mais torch ne voit pas de GPU "
                                "(vérifier l'installation de PyTorch avec CUDA)")
         print(f"[OmniParser] device={self.device} box_threshold={box_threshold} ocr={OCR_ENGINE}")
-        self.yolo = get_yolo_model(device=self.device)
-        self.caption = get_caption_model_processor(
-            "florence2", str(OMNI / "weights/icon_caption_florence"), device=self.device)
-        # Le moteur OCR est créé ici (et non au premier parse) pour que tout le coût soit au démarrage
-        (get_paddle_ocr if OCR_ENGINE == "paddleocr" else get_easyocr_reader)()
+        # Les trois chargements sont indépendants : en parallèle, le démarrage prend le temps du
+        # plus long au lieu de la somme (lecture des poids sur disque, init CUDA, init OCR)
+        with ThreadPoolExecutor(max_workers=3, thread_name_prefix="omniparser-init") as pool:
+            yolo = pool.submit(omni.get_yolo_model, device=self.device)
+            caption = pool.submit(omni.get_caption_model_processor, "florence2",
+                                  str(OMNI / "weights/icon_caption_florence"), device=self.device)
+            # créé ici (et non au premier parse) pour que tout le coût soit au démarrage
+            ocr = pool.submit(omni.get_paddle_ocr if OCR_ENGINE == "paddleocr" else omni.get_easyocr_reader)
+            self.yolo, self.caption, _ = yolo.result(), caption.result(), ocr.result()
         self.box_threshold = box_threshold
         self.iou_threshold = iou_threshold
+        # Tout le travail GPU (YOLO, Florence-2) passe par ce thread unique :
+        # - YOLO y tourne pendant que l'OCR (CPU pour PaddleOCR) tourne dans le thread appelant ;
+        # - torch/CUDA paie ~1 s au premier appel de Florence dans chaque nouveau thread : un thread
+        #   fixe, chauffé par `warmup`, évite de le repayer quel que soit le thread qui appelle `parse`
+        self._gpu_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="omniparser-gpu")
+        # description Florence-2 d'une icône, indexée par l'empreinte de sa vignette 64×64 : d'une
+        # observation à l'autre (et entre écrans défilés qui se recouvrent) les mêmes icônes reviennent
+        self._captions: dict[bytes, str] = {}
+        # idem pour la reconnaissance PaddleOCR (texte, score) de chaque vignette de ligne
+        self._texts: dict[bytes, tuple] = {}
+
+    # ---- étapes
+    def _cached(self, cache: dict, keys: list, compute) -> list:
+        """Valeurs de `cache` pour `keys` ; `compute(indices)` calcule (dans l'ordre) celles qui manquent."""
+        todo = list(dict.fromkeys(k for k in keys if k not in cache))
+        if todo:
+            first = {k: i for i, k in reversed(list(enumerate(keys)))}
+            values = compute([first[k] for k in todo])
+            if len(cache) + len(todo) > self.CACHE_SIZE:
+                cache.clear()
+            cache.update(zip(todo, values))
+        return [cache[k] for k in keys]
+
+    @staticmethod
+    def _key(a) -> bytes:
+        """Empreinte d'une vignette (tableau numpy) : mêmes pixels ⇒ même clé."""
+        import hashlib
+        return hashlib.blake2b(a.tobytes() + repr(a.shape).encode(), digest_size=16).digest()
+
+    def _paddle(self, arr):
+        """OCR PaddleOCR découpé en détection puis reconnaissance, la reconnaissance (≈90 % du temps,
+        sur CPU) étant mise en cache par vignette de ligne. Même résultat que `PaddleOCR.ocr(arr, cls=False)`."""
+        import copy
+        from paddleocr.paddleocr import predict_system as ps
+        ocr = self._omni.get_paddle_ocr()
+        boxes, _ = ocr.text_detector(arr)
+        if boxes is None or len(boxes) == 0:
+            return []
+        boxes = ps.sorted_boxes(boxes)
+        crop = ps.get_rotate_crop_image if ocr.args.det_box_type == "quad" else ps.get_minarea_rect_crop
+        crops = [crop(arr, copy.deepcopy(b)) for b in boxes]
+        rec = self._cached(self._texts, [self._key(c) for c in crops],
+                           lambda idx: ocr.text_recognizer([crops[i] for i in idx])[0])
+        return [(b.tolist(), r) for b, r in zip(boxes, rec)]
+
+    def _ocr(self, arr):
+        """OCR de l'image (tableau numpy RGB) ; renvoie (textes, boîtes xyxy en pixels)."""
+        if OCR_ENGINE == "paddleocr":
+            result = [(coord, txt) for coord, (txt, score) in self._paddle(arr) if score > 0.9]
+        else:
+            result = [(coord, txt) for coord, txt, _ in self._omni.get_easyocr_reader().readtext(
+                arr, paragraph=False, text_threshold=0.9)]
+        return [t for _, t in result], [self._omni.get_xyxy(c) for c, _ in result]
+
+    def _detect(self, image: Image.Image):
+        """Boîtes YOLO des éléments d'interface, en ratio 0-1 de l'image (liste de [x1, y1, x2, y2])."""
+        w, h = image.size
+        xyxy, _, _ = self._omni.predict_yolo(model=self.yolo, image=image, box_threshold=self.box_threshold,
+                                             imgsz=640, scale_img=False, iou_threshold=0.1)
+        return (xyxy / self._torch.tensor([w, h, w, h], device=xyxy.device)).tolist()
+
+    def _describe_icons(self, arr, boxes: list) -> list[str]:
+        """Descriptions Florence-2 des icônes `boxes` (ratio 0-1) ; seules les vignettes jamais vues
+        passent par le modèle, les autres viennent du cache."""
+        import cv2
+        h, w = arr.shape[:2]
+        crops = []
+        for x1, y1, x2, y2 in boxes:
+            crop = arr[int(y1 * h):int(y2 * h), int(x1 * w):int(x2 * w)]
+            crops.append(cv2.resize(crop, (64, 64)) if crop.size else np.zeros((64, 64, 3), np.uint8))
+
+        return self._cached(self._captions, [self._key(c) for c in crops], lambda idx: self._gpu_pool.submit(
+            self._caption_batch, [crops[i] for i in idx]).result())
+
+    # Tailles de lot Florence-2 : CUDA paie 0,6-1 s la première fois qu'il voit une nouvelle taille de
+    # lot. Les lots sont complétés jusqu'à l'une de ces tailles, toutes chauffées par `warmup`.
+    _CAPTION_BUCKETS = (8, 16, 32, 64)
+
+    def _caption_batch(self, crops: list) -> list[str]:
+        """Florence-2 sur des vignettes 64×64 (sans cache), par lots de 64. À appeler dans `_gpu_pool`."""
+        model, processor = self.caption["model"], self.caption["processor"]
+        images = [Image.fromarray(c) for c in crops]
+        texts = []
+        with self._torch.inference_mode():
+            for i in range(0, len(images), 64):
+                batch = images[i:i + 64]
+                n = len(batch)
+                size = next(s for s in self._CAPTION_BUCKETS if s >= n)
+                batch = batch + [batch[0]] * (size - n)          # complément, résultats ignorés
+                if model.device.type == "cuda":
+                    inputs = processor(images=batch, text=["<CAPTION>"] * len(batch), return_tensors="pt",
+                                       do_resize=False).to(device=model.device, dtype=self._torch.float16)
+                else:
+                    inputs = processor(images=batch, text=["<CAPTION>"] * len(batch),
+                                       return_tensors="pt").to(device=model.device)
+                ids = model.generate(input_ids=inputs["input_ids"], pixel_values=inputs["pixel_values"],
+                                     max_new_tokens=20, num_beams=1, do_sample=False)
+                texts += [t.strip() for t in processor.batch_decode(ids, skip_special_tokens=True)][:n]
+        return texts
+
+    def warmup(self):
+        """Premier passage à vide de chaque modèle (init CUDA/cuDNN, compilation des kernels), sinon
+        payé par la première vraie analyse (plusieurs secondes)."""
+        # Une image avec du texte et un « bouton » : PaddleOCR renvoie None sur une image vide
+        warm = Image.new("RGB", (1280, 800), "white")
+        draw = ImageDraw.Draw(warm)
+        draw.text((40, 40), "Échauffement OmniParser", fill="black")
+        draw.rounded_rectangle((40, 100, 200, 140), radius=8, fill=(30, 110, 230))
+        self.parse_elements(warm)
+        # Florence, dans son thread, pour chaque taille de lot possible
+        rng = np.random.default_rng(0)
+        for size in self._CAPTION_BUCKETS:
+            self._gpu_pool.submit(self._caption_batch, [rng.integers(0, 255, (64, 64, 3), dtype=np.uint8)
+                                                        for _ in range(size)]).result()
+        self._texts.clear()
+        self._captions.clear()
+
+    def parse_elements(self, image: Image.Image) -> list[dict]:
+        """Analyse une capture d'écran : OCR + YOLO (en parallèle) puis description des icônes.
+
+        Renvoie la liste brute OmniParser : dicts avec `bbox` en ratio 0-1 (x1, y1, x2, y2),
+        `type` ("text" ou "icon"), `content`, `interactivity`, `source`.
+        """
+        image = image.convert("RGB")
+        w, h = image.size
+        arr = np.asarray(image)
+        yolo = self._gpu_pool.submit(self._detect, image)
+        text, ocr_bbox = self._ocr(arr)
+        icons = yolo.result()
+
+        area = lambda b: int(b[2] * w) - int(b[0] * w) > 0 and int(b[3] * h) - int(b[1] * h) > 0
+        ocr_elems = [{"type": "text", "bbox": [b[0] / w, b[1] / h, b[2] / w, b[3] / h], "interactivity": False,
+                      "content": t, "source": "box_ocr_content_ocr"} for b, t in zip(ocr_bbox, text)]
+        ocr_elems = [e for e in ocr_elems if area(e["bbox"])]
+        icon_elems = [{"type": "icon", "bbox": b, "interactivity": True, "content": None} for b in icons if area(b)]
+        parsed = self._omni.remove_overlap_new(boxes=icon_elems, iou_threshold=self.iou_threshold,
+                                               ocr_bbox=ocr_elems)
+        # sans texte OCR, OmniParser renvoie les boîtes d'icônes nues (listes) au lieu de dicts
+        parsed = [p if isinstance(p, dict) else {"type": "icon", "bbox": p, "interactivity": True,
+                                                 "content": None, "source": "box_yolo_content_yolo"}
+                  for p in parsed]
+        parsed.sort(key=lambda e: e["content"] is None)       # icônes sans texte à la fin, comme OmniParser
+        todo = [e for e in parsed if e["content"] is None]
+        for e, caption in zip(todo, self._describe_icons(arr, [e["bbox"] for e in todo])):
+            e["content"] = caption
+        return parsed
 
     def parse(self, image: Image.Image):
-        """Analyse une capture d'écran.
+        """Comme `parse_elements`, mais renvoie aussi l'image annotée par OmniParser (numéros des boîtes).
 
-        Lance l'OCR, la détection des boîtes (YOLO) et la description des icônes (Florence-2).
-        Renvoie un tuple (image annotée avec les numéros, liste brute OmniParser) ; chaque
-        élément de la liste est un dict avec `bbox` en ratio 0-1, `type`, `content`, `interactivity`.
+        Renvoie un tuple (image annotée, liste brute OmniParser). Le dessin coûte ~50-80 ms :
+        `BrowserAgent` utilise `parse_elements` et dessine sa propre annotation.
         """
+        parsed = self.parse_elements(image)
         image = image.convert("RGB")
         r = max(image.size) / 3200
         cfg = {"text_scale": 0.8 * r, "text_thickness": max(int(2 * r), 1),
                "text_padding": max(int(3 * r), 1), "thickness": max(int(3 * r), 1)}
-        with contextlib.redirect_stdout(io.StringIO()):
-            (text, ocr_bbox), _ = self._check_ocr_box(
-                image, display_img=False, output_bb_format="xyxy",
-                easyocr_args={"paragraph": False, "text_threshold": 0.9},
-                use_paddleocr=OCR_ENGINE == "paddleocr")
-            labeled_b64, _, parsed = self._som(
-                image, self.yolo, BOX_TRESHOLD=self.box_threshold, output_coord_in_ratio=True,
-                ocr_bbox=ocr_bbox, draw_bbox_config=cfg, caption_model_processor=self.caption,
-                ocr_text=text, use_local_semantics=True, iou_threshold=self.iou_threshold,
-                imgsz=640, batch_size=64)
-        annotated = Image.open(io.BytesIO(base64.b64decode(labeled_b64)))
-        return annotated, parsed
+        boxes = self._torch.tensor([e["bbox"] for e in parsed]).reshape(-1, 4)
+        from torchvision.ops import box_convert
+        frame, _ = self._omni.annotate(image_source=np.asarray(image), phrases=list(range(len(parsed))),
+                                       boxes=box_convert(boxes, in_fmt="xyxy", out_fmt="cxcywh"),
+                                       logits=None, **cfg)
+        return Image.fromarray(frame), parsed
 
 
 # --------------------------------------------------------------------------- défilement (JS)
@@ -163,6 +310,29 @@ _JS_FIND_SCROLLER = """() => {
   if (best) { best.setAttribute('data-ba-scroller', ''); return 'element'; }
   return 'none';
 }"""
+# Injecté dans chaque document dès sa création : date de la dernière modification du DOM
+# (les changements du seul attribut `style`, typiques des animations JS, sont ignorés)
+_JS_INIT_MUTATIONS = """(() => {
+  window.__baLastMut = performance.now();
+  new MutationObserver(recs => {
+    if (recs.some(r => r.type !== 'attributes' || r.attributeName !== 'style'))
+      window.__baLastMut = performance.now();
+  }).observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
+})();"""
+# [ms depuis la dernière modification du DOM, une image visible encore en chargement, readyState]
+_JS_PAGE_STATE = """() => {
+  const pendingImg = Array.from(document.images).some(i => {
+    if (i.complete) return false;
+    const r = i.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight;
+  });
+  return [performance.now() - (window.__baLastMut ?? 0), pendingImg, document.readyState];
+}"""
+# Types de requêtes qui retardent la stabilité (les images sont suivies côté page, seulement si visibles)
+_TRACKED_REQUESTS = {"document", "xhr", "fetch", "script", "stylesheet", "font"}
+# Une requête en cours depuis plus longtemps (long-polling, streaming, analytics) n'est plus attendue
+_LONG_REQUEST_S = 1.0
+
 # Vrai si une fenêtre modale visible (bannière cookies, popup...) couvre une partie notable de l'écran
 _JS_HAS_MODAL = """() => {
   for (const e of document.querySelectorAll('[role=dialog],[role=alertdialog],[aria-modal=true],dialog[open]')) {
@@ -256,11 +426,22 @@ def _load_parser_warm() -> ScreenParser:
     """Charge OmniParser puis fait un premier passage à vide : le premier passage réel est sinon
     plusieurs secondes plus lent (initialisation CUDA/cuDNN, compilation des kernels)."""
     parser = ScreenParser()
-    # Une image avec du texte : PaddleOCR renvoie None (pas de liste) sur une image vide
-    warm = Image.new("RGB", (640, 400), "white")
-    ImageDraw.Draw(warm).text((40, 40), "Échauffement OmniParser", fill="black")
-    parser.parse(warm)
+    parser.warmup()
     return parser
+
+
+def _camoufox_real_executable() -> str | None:
+    """Chemin réel (junctions/liens résolus) de camoufox.exe, ou None s'il est introuvable.
+
+    Sous Windows, lancer camoufox.exe via une junction (ex. `%LOCALAPPDATA%\\camoufox` redirigé
+    hors d'AppData) fait échouer le chargement SxS : « Assembly dépendant mozglue introuvable ».
+    Le lancer par son chemin réel évite l'erreur.
+    """
+    try:
+        from camoufox.pkgman import launch_path
+        return os.path.realpath(launch_path())
+    except Exception:
+        return None
 
 
 class BrowserAgent:
@@ -302,11 +483,16 @@ class BrowserAgent:
         if self._parser is None and self._parser_future is None:
             self._parser_future = ThreadPoolExecutor(max_workers=1, thread_name_prefix="omniparser-load").submit(_load_parser_warm)
         from camoufox.sync_api import Camoufox
-        self._cm = Camoufox(**self.opts)
+        opts = dict(self.opts)
+        exe = _camoufox_real_executable()
+        if exe and "executable_path" not in opts:
+            opts["executable_path"] = exe
+        self._cm = Camoufox(**opts)
         self.browser = self._cm.__enter__()
         # Viewport fixe : sinon un WM en tuiles (Wayland) peut réduire la fenêtre et donc la page
         w, h = self.opts["window"]
         self._page = self.browser.new_page(viewport={"width": w, "height": h})
+        self._watch_activity(self._page)
         if self.log_dir:
             self.log_dir.mkdir(parents=True, exist_ok=True)
         return self
@@ -332,7 +518,7 @@ class BrowserAgent:
             if self._parser_future is not None:
                 self._parser = self._parser_future.result()
             else:
-                self._parser = ScreenParser()
+                self._parser = _load_parser_warm()
         return self._parser
 
     # ---- accès direct à la page (Playwright)
@@ -391,14 +577,18 @@ class BrowserAgent:
         caller = inspect.currentframe().f_back
         where = f"{Path(caller.f_code.co_filename).name}:{caller.f_lineno} ({caller.f_code.co_name})"
         self._settle()
+        t_settled = time.perf_counter()
         annotated, self.elements = self._scan(full_page)
+        t_scanned = time.perf_counter()
         self.step += 1
         name = f"step_{self.step:03d}.png"
         if self.log_dir:
-            annotated.save(self.log_dir / name)
+            # PNG peu compressé : 3-4× plus rapide à écrire qu'au niveau par défaut, fichier ~30 % plus gros
+            annotated.save(self.log_dir / name, compress_level=1)
         self.last_annotated = annotated
         print(f"[observe] {name if self.log_dir else '(pas de log)'} — {len(self.elements)} éléments "
-              f"en {time.perf_counter() - t0:.2f}s ({where})")
+              f"en {time.perf_counter() - t0:.2f}s (attente page {t_settled - t0:.2f}s, "
+              f"analyse {t_scanned - t_settled:.2f}s) ({where})")
         return self.describe()
 
     def _evaluate_stable(self, script: str, arg=None, retries: int = 3):
@@ -425,15 +615,15 @@ class BrowserAgent:
         return int(self._evaluate_stable(_JS_SCROLL_SET, max(int(y), 0)))
 
     def _parse_tile(self, img: Image.Image, vw: int, vh: int):
-        """Analyse une capture ; renvoie (image annotée, liste de dicts avec `box` en pixels du viewport)."""
-        annotated, parsed = self.parser.parse(img)
+        """Analyse une capture ; renvoie (None, liste de dicts avec `box` en pixels du viewport)."""
+        parsed = self.parser.parse_elements(img)
         out = []
         for el in parsed:
             x1, y1, x2, y2 = el["bbox"]
             out.append({"box": (round(x1 * vw), round(y1 * vh), round(x2 * vw), round(y2 * vh)),
                         "type": el["type"], "content": str(el["content"] or ""),
                         "interactive": bool(el["interactivity"])})
-        return annotated, out
+        return None, out
 
     def _scan(self, full_page: bool):
         """Analyse la page (un écran ou toute la hauteur) ; renvoie (image annotée, éléments)."""
@@ -778,15 +968,55 @@ class BrowserAgent:
         if extra > 0:
             time.sleep(extra)
 
-    def _settle(self, timeout_ms: int = 5000):
-        """Laisse à une éventuelle navigation le temps de démarrer, puis attend la fin du chargement.
+    def _watch_activity(self, page):
+        """Suit l'activité de `page` pour `_settle` : modifications du DOM (script injecté) et
+        requêtes réseau en cours (événements Playwright)."""
+        self._inflight: dict = {}                     # requête -> instant de départ
+        self._last_net = time.monotonic()
 
-        `networkidle` est borné à SETTLE_IDLE_MS : les sites qui gardent des connexions ouvertes
-        (Instagram, sites avec websockets/analytics) n'y arrivent jamais et bloqueraient sinon 5 s.
+        def started(req):
+            if req.resource_type in _TRACKED_REQUESTS:
+                self._inflight[req] = time.monotonic()
+                self._last_net = time.monotonic()
+
+        def ended(req):
+            if self._inflight.pop(req, None) is not None:
+                self._last_net = time.monotonic()
+
+        page.add_init_script(_JS_INIT_MUTATIONS)
+        page.on("request", started)
+        page.on("requestfinished", ended)
+        page.on("requestfailed", ended)
+
+    def _settle(self, timeout_ms: int = 5000):
+        """Laisse à une éventuelle navigation le temps de démarrer, attend `load`, puis attend que
+        la page soit stable : DOM inchangé et aucune requête utile depuis SETTLE_QUIET_MS, images
+        visibles chargées. Borné à SETTLE_IDLE_MS.
+
+        Remplace `networkidle` de Playwright, qui exige 500 ms sans aucune connexion et n'arrive
+        jamais sur les sites qui gardent des connexions ouvertes (Instagram, Google, analytics) :
+        il coûtait 0,5 à 1,5 s par observation. Ici les requêtes ouvertes depuis plus de
+        `_LONG_REQUEST_S` (long-polling, streaming) sont ignorées.
         """
         time.sleep(SETTLE_DELAY)
         with contextlib.suppress(Exception):
             self._page.wait_for_load_state("load", timeout=timeout_ms)
-        with contextlib.suppress(Exception):
-            self._page.wait_for_load_state("networkidle", timeout=SETTLE_IDLE_MS)
+        quiet = SETTLE_QUIET_MS / 1000
+        deadline = time.monotonic() + SETTLE_IDLE_MS / 1000
+        while time.monotonic() < deadline:
+            try:
+                dom_quiet_ms, img_pending, ready = self._page.evaluate(_JS_PAGE_STATE)
+            except Exception:                         # navigation en cours : contexte JS détruit
+                with contextlib.suppress(Exception):
+                    self._page.wait_for_load_state("load", timeout=timeout_ms)
+                time.sleep(0.03)
+                continue
+            now = time.monotonic()
+            for req in [r for r, t in self._inflight.items() if now - t > 60]:
+                del self._inflight[req]               # connexions qui ne se terminent jamais
+            net_busy = any(now - t < _LONG_REQUEST_S for t in self._inflight.values())
+            if (ready == "complete" and dom_quiet_ms >= SETTLE_QUIET_MS and not img_pending
+                    and not net_busy and now - self._last_net >= quiet):
+                break
+            self._page.wait_for_timeout(30)           # laisse Playwright traiter les événements réseau
         self._wait_paint()

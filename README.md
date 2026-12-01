@@ -106,7 +106,7 @@ INSTA_PASSWORD=ton_mot_de_passe
 BOX_THRESHOLD=0.05     # seuil de confiance YOLO (plus haut = moins de boîtes, plus rapide)
 DEVICE=                # cuda | cpu | vide = automatique
 OCR_ENGINE=easyocr     # easyocr | paddleocr
-PADDLE_GPU=0           # 1 = PaddleOCR sur GPU
+PADDLE_REC_BATCH=6     # lots de reconnaissance PaddleOCR (6 = le plus rapide sur CPU)
 MAX_TILES=15           # nb max d'écrans analysés par observe()
 ```
 

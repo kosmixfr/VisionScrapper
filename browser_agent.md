@@ -27,6 +27,9 @@ with BrowserAgent() as agent:
 | Variable | Défaut | Rôle |
 |---|---|---|
 | `OCR_ENGINE` | `easyocr` | Moteur OCR : `easyocr` ou `paddleocr` ([PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)) |
+| `PADDLE_REC_BATCH` | `6` | Taille des lots de reconnaissance PaddleOCR (6 = le plus rapide sur CPU) |
+| `PADDLE_DET_SCORE` | `slow` | Score des boîtes de texte PaddleOCR : `slow` (plus précis) ou `fast` |
+| `SETTLE_QUIET_MS` | `200` | `observe()` attend que ni le DOM ni le réseau n'aient bougé depuis ce délai (ms), au plus `SETTLE_IDLE_MS` |
 
 ## Constantes
 
@@ -76,12 +79,21 @@ Charge les modèles OmniParser : YOLO pour la détection des boîtes et Florence
 | `box_threshold` | `0.05` | Seuil de confiance minimal des boîtes détectées |
 | `iou_threshold` | `0.1` | Seuil de chevauchement (IoU) pour fusionner les boîtes |
 
-#### `ScreenParser.parse(image) -> (Image, list)`
+#### `ScreenParser.parse_elements(image) -> list`
 
-Analyse une capture d'écran : OCR, détection des boîtes (YOLO) et description des icônes (Florence-2).
+Analyse une capture d'écran : OCR (CPU) et détection des boîtes YOLO (GPU) en parallèle, puis description des icônes (Florence-2).
 
 - **Entrée** : `image` (PIL `Image`)
-- **Sortie** : un tuple `(image annotée, liste brute)`. L'image annotée porte les numéros. Chaque élément de la liste est un dict avec les clés `bbox` (ratio 0-1), `type`, `content` et `interactivity`.
+- **Sortie** : liste brute ; chaque élément est un dict avec les clés `bbox` (ratio 0-1), `type`, `content`, `interactivity` et `source`.
+- Les lignes de texte (reconnaissance PaddleOCR) et les descriptions d'icônes sont mises en cache par vignette : un écran déjà vu (nouvelle observation de la même page, écrans défilés qui se recouvrent) ne repasse pas par les modèles.
+
+#### `ScreenParser.parse(image) -> (Image, list)`
+
+Comme `parse_elements`, plus l'image annotée par OmniParser (numéros des boîtes). Le dessin coûte ~50-80 ms ; `BrowserAgent` ne l'utilise pas (il dessine sa propre annotation).
+
+#### `ScreenParser.warmup()`
+
+Premier passage à vide de chaque modèle (init CUDA, une fois par taille de lot Florence-2). Appelé par `BrowserAgent` au chargement, en parallèle du lancement du navigateur.
 
 ---
 
@@ -165,7 +177,7 @@ Pour ce que les actions de haut niveau ne couvrent pas, on accède directement �
 #### Méthodes privées
 
 - **`_viewport() -> (int, int)`** (privée) : taille du viewport en pixels.
-- **`_settle(timeout_ms=5000)`** (privée) : laisse démarrer une éventuelle navigation, puis attend les états `load` et `networkidle`.
+- **`_settle(timeout_ms=5000)`** (privée) : laisse démarrer une éventuelle navigation, attend `load`, puis que la page soit stable : DOM inchangé et aucune requête utile depuis `SETTLE_QUIET_MS`, images visibles chargées (au plus `SETTLE_IDLE_MS`). Les requêtes ouvertes depuis plus d'1 s (long-polling, streaming) sont ignorées. Remplace `networkidle`, qui coûtait 0,5 à 1,5 s par observation.
 - **`_element(element_id) -> Element`** (privée) : renvoie l'élément de la dernière observation. Lève `ValueError` s'il n'existe pas.
 
 ---
