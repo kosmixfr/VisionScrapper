@@ -1,4 +1,4 @@
-"""Actions navigateur pour une IA : Camoufox (navigateur) + OmniParser (vision).
+"""Actions navigateur pour une IA : Chromium de l'utilisateur ou Camoufox (navigateur) + OmniParser (vision).
 
 Boucle typique :
     with BrowserAgent() as agent:
@@ -26,6 +26,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent
 OMNI = ROOT / "OmniParser"
+# Profil dédié du navigateur Chromium automatisé (cookies et connexions conservés entre sessions)
+DEFAULT_PROFILE = ROOT / ".browser-profile"
 
 
 def _load_dotenv(path: Path):
@@ -62,6 +64,14 @@ TILE_WAIT = float(os.environ.get("TILE_WAIT", "0.1"))
 SETTLE_IDLE_MS = int(os.environ.get("SETTLE_IDLE_MS", "1500"))
 # Page considérée stable quand ni le DOM ni le réseau n'ont bougé depuis SETTLE_QUIET_MS (ms)
 SETTLE_QUIET_MS = int(os.environ.get("SETTLE_QUIET_MS", "200"))
+# Navigateur : "chromium" (défaut, navigateur Chromium de l'utilisateur) ou "camoufox"
+BROWSER = os.environ.get("BROWSER", "chromium").strip().lower()
+# Dossier de profil du Chromium automatisé (BROWSER_PATH, l'exécutable, est lu par find_chromium)
+BROWSER_PROFILE = os.environ.get("BROWSER_PROFILE", "").strip().strip('"') or str(DEFAULT_PROFILE)
+# Se brancher sur un Chromium déjà lancé avec --remote-debugging-port (ex. http://localhost:9222)
+BROWSER_CDP_URL = os.environ.get("BROWSER_CDP_URL", "").strip()
+if BROWSER not in ("chromium", "camoufox"):
+    raise ValueError(f"BROWSER={BROWSER!r} inconnu : utiliser 'chromium' ou 'camoufox'")
 if OCR_ENGINE not in ("easyocr", "paddleocr"):
     raise ValueError(f"OCR_ENGINE invalide : {OCR_ENGINE!r} (attendu : easyocr ou paddleocr)")
 
@@ -450,6 +460,143 @@ def _load_parser_warm() -> ScreenParser:
     return parser
 
 
+# Navigateurs Chromium reconnus (nom de l'exécutable sans extension, en minuscules)
+_CHROMIUM_EXES = {"chrome", "msedge", "brave", "brave-browser", "chromium", "chromium-browser",
+                  "google-chrome", "google-chrome-stable", "microsoft-edge", "vivaldi", "thorium"}
+
+
+def _default_browser_exe() -> str | None:
+    """Exécutable du navigateur par défaut de l'utilisateur (Windows : registre ; Linux : xdg)."""
+    try:
+        if sys.platform == "win32":
+            import shlex
+            import winreg
+            assoc = r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, assoc) as k:
+                prog_id = winreg.QueryValueEx(k, "ProgId")[0]
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, rf"{prog_id}\shell\open\command") as k:
+                cmd = winreg.QueryValueEx(k, "")[0]
+            return shlex.split(cmd, posix=False)[0].strip('"')
+        if sys.platform.startswith("linux"):
+            import shutil
+            import subprocess
+            desktop = subprocess.run(["xdg-settings", "get", "default-web-browser"],
+                                     capture_output=True, text=True, timeout=5).stdout.strip()
+            return shutil.which(desktop.removesuffix(".desktop")) if desktop else None
+    except Exception:
+        return None
+    return None
+
+
+def _chromium_candidates() -> list[str]:
+    """Emplacements habituels des navigateurs Chromium, par ordre de préférence."""
+    if sys.platform == "win32":
+        bases = [os.environ.get(v) for v in ("LOCALAPPDATA", "PROGRAMFILES", "PROGRAMFILES(X86)")]
+        rel = [r"Google\Chrome\Application\chrome.exe", r"Microsoft\Edge\Application\msedge.exe",
+               r"BraveSoftware\Brave-Browser\Application\brave.exe", r"Chromium\Application\chrome.exe",
+               r"Vivaldi\Application\vivaldi.exe"]
+        return [str(Path(b) / r) for r in rel for b in bases if b]
+    if sys.platform == "darwin":
+        apps = ["Google Chrome", "Microsoft Edge", "Brave Browser", "Chromium", "Vivaldi"]
+        return [f"/Applications/{a}.app/Contents/MacOS/{a}" for a in apps]
+    import shutil
+    names = ["google-chrome", "google-chrome-stable", "microsoft-edge", "brave-browser", "brave",
+             "chromium", "chromium-browser", "vivaldi"]
+    return [p for p in (shutil.which(n) for n in names) if p]
+
+
+def find_chromium() -> str | None:
+    """Navigateur Chromium de l'utilisateur : BROWSER_PATH, sinon le navigateur par défaut s'il est
+    basé sur Chromium, sinon le premier Chrome/Edge/Brave/Chromium/Vivaldi installé.
+    None = aucun trouvé (Playwright utilisera alors son propre Chromium, s'il est installé)."""
+    explicit = os.environ.get("BROWSER_PATH", "").strip().strip('"')
+    if explicit:
+        if not Path(explicit).is_file():
+            raise FileNotFoundError(f"BROWSER_PATH introuvable : {explicit}")
+        return explicit
+    default = _default_browser_exe()
+    if default and Path(default).is_file() and Path(default).stem.lower() in _CHROMIUM_EXES:
+        return default
+    return next((p for p in _chromium_candidates() if Path(p).is_file()), None)
+
+
+# Dossier de données habituel de chaque navigateur Chromium : (noms d'exécutable, Windows, macOS, Linux)
+_USER_DATA = [
+    ({"brave", "brave-browser"}, r"BraveSoftware\Brave-Browser\User Data",
+     "BraveSoftware/Brave-Browser", "BraveSoftware/Brave-Browser"),
+    ({"chrome", "google-chrome", "google-chrome-stable"}, r"Google\Chrome\User Data",
+     "Google/Chrome", "google-chrome"),
+    ({"msedge", "microsoft-edge"}, r"Microsoft\Edge\User Data", "Microsoft Edge", "microsoft-edge"),
+    ({"chromium", "chromium-browser"}, r"Chromium\User Data", "Chromium", "chromium"),
+    ({"vivaldi"}, r"Vivaldi\User Data", "Vivaldi", "vivaldi"),
+]
+
+
+def _user_data_dir(entry) -> Path:
+    """Dossier de données d'une ligne de `_USER_DATA` pour le système courant."""
+    if sys.platform == "win32":
+        return Path(os.environ.get("LOCALAPPDATA", "")) / entry[1]
+    if sys.platform == "darwin":
+        return Path.home() / "Library/Application Support" / entry[2]
+    return Path.home() / ".config" / entry[3]
+
+
+def real_profile_root(profile: str | Path | None, exe: str | None) -> Path | None:
+    r"""Dossier de données habituel du navigateur si `profile` le désigne, sinon None.
+
+    `profile` = "default" : celui du navigateur `exe` ; un chemin : le dossier de données habituel
+    qui le contient (`…\User Data` ou un de ses profils, ex. `…\User Data\Default`).
+    """
+    if not profile:
+        return None
+    if str(profile).strip().lower() == "default":
+        stem = Path(exe).stem.lower() if exe else ""
+        entry = next((e for e in _USER_DATA if stem in e[0]), None)
+        if entry is None:
+            raise ValueError(f"BROWSER_PROFILE=default : dossier de données inconnu pour {exe!r}")
+        return _user_data_dir(entry)
+    p = Path(profile).expanduser().resolve()
+    for entry in _USER_DATA:
+        root = _user_data_dir(entry)
+        if p == root.resolve() or root.resolve() in p.parents:
+            return root
+    return None
+
+
+def _port_open(port: int) -> bool:
+    """Vrai si un serveur écoute sur 127.0.0.1:`port`."""
+    import socket
+    with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), timeout=0.5):
+        return True
+    return False
+
+
+def _devtools_endpoint(root: Path) -> str | None:
+    """Adresse WebSocket du débogage à distance du navigateur ouvert sur `root`, ou None.
+
+    Activé depuis la page `<navigateur>://inspect/#remote-debugging`, le navigateur écrit le
+    port et le chemin du point d'accès dans `<root>/DevToolsActivePort`.
+    """
+    with contextlib.suppress(OSError, ValueError, IndexError):
+        port, path = (root / "DevToolsActivePort").read_text().split()[:2]
+        if _port_open(int(port)):
+            return f"ws://127.0.0.1:{int(port)}{path}"
+    return None
+
+
+def _browser_running(exe: str) -> bool:
+    """Vrai si un processus de l'exécutable `exe` tourne."""
+    import subprocess
+    name = Path(exe).name
+    with contextlib.suppress(Exception):
+        if sys.platform == "win32":
+            out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {name}", "/NH"],
+                                 capture_output=True, text=True, timeout=10).stdout
+            return name.lower() in out.lower()
+        return subprocess.run(["pgrep", "-f", exe], capture_output=True, timeout=10).returncode == 0
+    return False
+
+
 def _camoufox_real_executable() -> str | None:
     """Chemin réel (junctions/liens résolus) de camoufox.exe, ou None s'il est introuvable.
 
@@ -465,23 +612,38 @@ def _camoufox_real_executable() -> str | None:
 
 
 class BrowserAgent:
-    """Pilote un navigateur Camoufox : observe l'écran et agit par numéro d'élément ou coordonnées.
+    """Pilote un navigateur (Chromium de l'utilisateur ou Camoufox) : observe l'écran et agit par
+    numéro d'élément ou coordonnées.
 
     Utilisable comme gestionnaire de contexte (`with BrowserAgent() as agent:`).
     """
 
     def __init__(self, headless: bool = False, window: tuple = (1280, 800), humanize: bool = True,
                  locale: str = "fr-FR", parser: ScreenParser | None = None,
-                 log_dir: str | Path | None = ROOT / "out/agent"):
+                 log_dir: str | Path | None = ROOT / "out/agent", browser: str = BROWSER,
+                 executable_path: str | None = None, profile_dir: str | Path | None = BROWSER_PROFILE,
+                 cdp_url: str | None = BROWSER_CDP_URL or None):
         """Prépare l'agent sans lancer le navigateur (voir `start`).
 
-        headless : navigateur sans fenêtre visible.
+        headless : navigateur sans fenêtre visible (ignoré avec `cdp_url`).
         window : taille fixe (largeur, hauteur) du viewport en pixels.
-        humanize : active les mouvements de souris/frappe réalistes de Camoufox.
+        humanize : mouvements de souris/frappe réalistes (Camoufox seulement).
         locale : langue du navigateur.
         parser : instance de `ScreenParser` à réutiliser ; sinon créée à la première observation.
         log_dir : dossier où sauvegarder une capture annotée par étape ; None désactive le log.
+        browser : "chromium" (navigateur Chromium installé : Chrome, Edge, Brave...) ou "camoufox".
+        executable_path : exécutable Chromium ; None = `find_chromium()` (navigateur par défaut).
+        profile_dir : profil persistant du Chromium (cookies, connexions) ; None = profil
+          temporaire. "default" (ou le chemin du profil habituel, ex. `…/Brave-Browser/User Data`)
+          = profil habituel : l'agent se branche sur le navigateur de l'utilisateur (lancé s'il
+          est fermé), où le débogage à distance doit être activé (brave://inspect/#remote-debugging).
+        cdp_url : se brancher sur un Chromium déjà ouvert (lancé avec --remote-debugging-port)
+          au lieu d'en lancer un ; l'agent y ouvre son propre onglet.
         """
+        if browser not in ("chromium", "camoufox"):
+            raise ValueError(f"browser={browser!r} inconnu : 'chromium' ou 'camoufox'")
+        self.kind = browser
+        self.executable_path, self.profile_dir, self.cdp_url = executable_path, profile_dir, cdp_url
         self.opts = dict(headless=headless, window=window, humanize=humanize, locale=locale)
         self._parser = parser
         self.log_dir = Path(log_dir) if log_dir else None
@@ -494,6 +656,8 @@ class BrowserAgent:
         # (full_page, empreinte de la page) de la dernière observation ; None = à refaire
         self._obs_key: tuple | None = None
         self._cm = self.browser = self._page = None
+        self._pw = self.context = None
+        self._attached = False                         # branché sur un navigateur déjà ouvert
         # un seul worker : les modèles GPU ne sont pas appelés en parallèle, seulement en
         # recouvrement avec le défilement/les captures du thread principal
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="omniparser")
@@ -501,10 +665,27 @@ class BrowserAgent:
 
     # ---- cycle de vie
     def start(self):
-        """Lance Camoufox, ouvre une page au viewport fixe et crée le dossier de logs. Renvoie `self`."""
+        """Lance le navigateur, ouvre une page au viewport fixe et crée le dossier de logs. Renvoie `self`."""
         # Charge OmniParser en parallèle du lancement du navigateur (les deux sont indépendants)
         if self._parser is None and self._parser_future is None:
             self._parser_future = ThreadPoolExecutor(max_workers=1, thread_name_prefix="omniparser-load").submit(_load_parser_warm)
+        # Viewport fixe : sinon un WM en tuiles (Wayland) peut réduire la fenêtre et donc la page
+        w, h = self.opts["window"]
+        try:
+            if self.kind == "camoufox":
+                self._start_camoufox(w, h)
+            else:
+                self._start_chromium(w, h)
+        except BaseException:
+            self.close()
+            raise
+        self._watch_activity(self._page)
+        if self.log_dir:
+            self.log_dir.mkdir(parents=True, exist_ok=True)
+        return self
+
+    def _start_camoufox(self, w: int, h: int):
+        """Lance Camoufox (Firefox furtif) et ouvre une page."""
         from camoufox.sync_api import Camoufox
         opts = dict(self.opts)
         exe = _camoufox_real_executable()
@@ -512,19 +693,98 @@ class BrowserAgent:
             opts["executable_path"] = exe
         self._cm = Camoufox(**opts)
         self.browser = self._cm.__enter__()
-        # Viewport fixe : sinon un WM en tuiles (Wayland) peut réduire la fenêtre et donc la page
-        w, h = self.opts["window"]
+        self.context = self.browser.contexts[0] if self.browser.contexts else None
         self._page = self.browser.new_page(viewport={"width": w, "height": h})
-        self._watch_activity(self._page)
-        if self.log_dir:
-            self.log_dir.mkdir(parents=True, exist_ok=True)
-        return self
+
+    def _start_chromium(self, w: int, h: int):
+        """Lance le Chromium de l'utilisateur via Playwright (ou s'y branche par CDP) et ouvre une page."""
+        from playwright.sync_api import sync_playwright
+        exe = self.executable_path or find_chromium()
+        endpoint = self.cdp_url
+        root = None if endpoint else real_profile_root(self.profile_dir, exe)
+        if root:
+            # Profil habituel : il ne s'ouvre que dans un seul processus (un second lancement est
+            # transmis à la fenêtre déjà ouverte), donc on se branche sur le navigateur de l'utilisateur
+            endpoint = self._user_browser_endpoint(exe, root)
+        self._pw = sync_playwright().start()
+        if endpoint:
+            # délai large : le navigateur demande d'autoriser la connexion (bouton « Autoriser »)
+            self.browser = self._pw.chromium.connect_over_cdp(endpoint, timeout=120_000)
+            self._attached = True
+            self.context = self.browser.contexts[0] if self.browser.contexts else self.browser.new_context()
+            self._page = self.context.new_page()
+            self._page.set_viewport_size({"width": w, "height": h})
+            print(f"[browser] branché sur {'le profil ' + str(root) if root else endpoint}")
+            return
+        locale = self.opts["locale"]
+        args = [
+            # pas de navigator.webdriver ni de bandeau « contrôlé par un logiciel automatisé »
+            "--disable-blink-features=AutomationControlled",
+            f"--lang={locale}",
+            f"--window-size={w + 16},{h + 140}",      # fenêtre ajustée au viewport (+ barres)
+        ]
+        opts = dict(executable_path=exe, headless=self.opts["headless"], locale=locale,
+                    viewport={"width": w, "height": h}, args=args,
+                    ignore_default_args=["--enable-automation"], accept_downloads=True)
+        if self.profile_dir:
+            Path(self.profile_dir).mkdir(parents=True, exist_ok=True)
+            self.context = self._pw.chromium.launch_persistent_context(str(self.profile_dir), **opts)
+        else:
+            self.browser = self._pw.chromium.launch(
+                **{k: v for k, v in opts.items() if k in ("executable_path", "headless", "args",
+                                                          "ignore_default_args")})
+            self.context = self.browser.new_context(
+                locale=locale, viewport={"width": w, "height": h}, accept_downloads=True)
+        # le contexte persistant ouvre déjà un onglet vide : on le réutilise
+        self._page = self.context.pages[0] if self.context.pages else self.context.new_page()
+        print(f"[browser] {exe or 'Chromium de Playwright'} (profil : {self.profile_dir or 'temporaire'})")
+
+    @staticmethod
+    def _user_browser_endpoint(exe: str | None, root: Path, wait_s: float = 30.0) -> str:
+        """Point d'accès du navigateur de l'utilisateur ouvert sur son profil habituel `root` ;
+        lance le navigateur normalement s'il est fermé. Le débogage à distance doit y être activé."""
+        endpoint = _devtools_endpoint(root)
+        if endpoint:
+            return endpoint
+        stem = Path(exe).stem.lower() if exe else ""
+        scheme = "brave" if "brave" in stem else "edge" if "edge" in stem else "chrome"
+        how = (f"Active le débogage à distance dans le navigateur : ouvre {scheme}://inspect/#remote-debugging, "
+               f"autorise le débogage, puis relance l'action et clique « Autoriser » dans le navigateur.")
+        if not exe:
+            raise RuntimeError(f"Navigateur introuvable pour le profil {root} : définir BROWSER_PATH")
+        if not _browser_running(exe):
+            import subprocess
+            print(f"[browser] lancement de {exe} sur le profil habituel")
+            flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            subprocess.Popen([exe], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, creationflags=flags, close_fds=True)
+            deadline = time.monotonic() + wait_s
+            while time.monotonic() < deadline:
+                time.sleep(0.5)
+                endpoint = _devtools_endpoint(root)
+                if endpoint:
+                    return endpoint
+        raise RuntimeError(f"Débogage à distance inactif sur le profil {root}. {how}")
 
     def close(self):
-        """Ferme le navigateur et libère les ressources. Sans danger à appeler plusieurs fois."""
-        if self._cm:
-            self._cm.__exit__(None, None, None)
-        self._cm = self.browser = self._page = None
+        """Ferme le navigateur et libère les ressources. Sans danger à appeler plusieurs fois.
+
+        Branché sur un navigateur déjà ouvert, ne ferme que l'onglet de l'agent."""
+        with contextlib.suppress(Exception):
+            if self._cm:
+                self._cm.__exit__(None, None, None)
+            elif self._attached:
+                if self._page:
+                    self._page.close()
+            elif self.context and not self.browser:     # contexte persistant
+                self.context.close()
+            elif self.browser:
+                self.browser.close()
+        with contextlib.suppress(Exception):
+            if self._pw:
+                self._pw.stop()
+        self._cm = self.browser = self._page = self._pw = self.context = None
+        self._attached = False
 
     def __enter__(self):
         """Démarre le navigateur (via `start`) et renvoie l'agent."""

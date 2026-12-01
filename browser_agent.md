@@ -1,6 +1,6 @@
 # browser_agent.py
 
-Actions navigateur pour une IA : **Camoufox** pour piloter le navigateur, **OmniParser** pour comprendre l'écran.
+Actions navigateur pour une IA : **Playwright** pour piloter le navigateur Chromium de l'utilisateur (ou **Camoufox**), **OmniParser** pour comprendre l'écran.
 
 L'agent observe la page sous forme d'une liste numérotée d'éléments visibles (`[id]`), puis agit sur ces éléments par leur numéro ou par coordonnées.
 
@@ -18,7 +18,7 @@ with BrowserAgent() as agent:
 
 ## Prérequis
 
-- `camoufox` (navigateur, module `camoufox.sync_api`)
+- `playwright` (pilote le navigateur Chromium installé) ; `camoufox` seulement avec `BROWSER=camoufox`
 - `PIL` (Pillow) et `torch`
 - Le dossier `OmniParser/` à côté de ce fichier, avec ses poids dans `OmniParser/weights/icon_caption_florence`
 
@@ -29,6 +29,10 @@ with BrowserAgent() as agent:
 | `OCR_ENGINE` | `easyocr` | Moteur OCR : `easyocr` ou `paddleocr` ([PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)) |
 | `PADDLE_REC_BATCH` | `6` | Taille des lots de reconnaissance PaddleOCR (6 = le plus rapide sur CPU) |
 | `PADDLE_DET_SCORE` | `slow` | Score des boîtes de texte PaddleOCR : `slow` (plus précis) ou `fast` |
+| `BROWSER` | `chromium` | Navigateur : `chromium` (Chrome, Edge, Brave… installé) ou `camoufox` |
+| `BROWSER_PATH` | auto | Exécutable Chromium ; vide = navigateur par défaut s'il est basé sur Chromium, sinon le premier Chrome/Edge/Brave/Chromium/Vivaldi trouvé |
+| `BROWSER_PROFILE` | `ROOT/.browser-profile` | Profil persistant du Chromium automatisé (cookies, connexions). `default` = profil habituel : branchement sur le navigateur de l'utilisateur (débogage à distance à activer sur `brave://inspect/#remote-debugging`) |
+| `BROWSER_CDP_URL` | vide | Se brancher sur un Chromium déjà lancé avec `--remote-debugging-port` (ex. `http://localhost:9222`) |
 | `SETTLE_QUIET_MS` | `200` | `observe()` attend que ni le DOM ni le réseau n'aient bougé depuis ce délai (ms), au plus `SETTLE_IDLE_MS` |
 
 ## Constantes
@@ -101,9 +105,9 @@ Premier passage à vide de chaque modèle (init CUDA, une fois par taille de lot
 
 ### `class BrowserAgent`
 
-Pilote un navigateur Camoufox. Il observe l'écran et agit par numéro d'élément ou par coordonnées. S'utilise comme gestionnaire de contexte (`with BrowserAgent() as agent:`).
+Pilote un navigateur (Chromium de l'utilisateur ou Camoufox). Il observe l'écran et agit par numéro d'élément ou par coordonnées. S'utilise comme gestionnaire de contexte (`with BrowserAgent() as agent:`).
 
-#### `BrowserAgent.__init__(headless=False, window=(1280, 800), humanize=True, locale="fr-FR", parser=None, log_dir=ROOT/"out/agent")`
+#### `BrowserAgent.__init__(headless=False, window=(1280, 800), humanize=True, locale="fr-FR", parser=None, log_dir=ROOT/"out/agent", browser=BROWSER, executable_path=None, profile_dir=BROWSER_PROFILE, cdp_url=BROWSER_CDP_URL)`
 
 Prépare l'agent sans lancer le navigateur (voir `start`).
 
@@ -111,14 +115,18 @@ Prépare l'agent sans lancer le navigateur (voir `start`).
 |---|---|---|
 | `headless` | `False` | Navigateur sans fenêtre visible |
 | `window` | `(1280, 800)` | Taille fixe du viewport `(largeur, hauteur)` en pixels |
-| `humanize` | `True` | Mouvements de souris et frappe réalistes de Camoufox |
+| `humanize` | `True` | Mouvements de souris et frappe réalistes (Camoufox seulement) |
 | `locale` | `"fr-FR"` | Langue du navigateur |
 | `parser` | `None` | Instance de `ScreenParser` à réutiliser. Sinon créée à la première observation. |
 | `log_dir` | `ROOT/"out/agent"` | Dossier des captures annotées par étape. `None` désactive le log. |
+| `browser` | `BROWSER` (`chromium`) | `chromium` ou `camoufox` |
+| `executable_path` | `None` | Exécutable Chromium ; `None` = `find_chromium()` |
+| `profile_dir` | `BROWSER_PROFILE` | Profil persistant ; `None` = profil temporaire ; `\"default\"` (ou le chemin du dossier de données habituel) = se brancher sur le navigateur de l'utilisateur, lancé normalement s'il est fermé |
+| `cdp_url` | `BROWSER_CDP_URL` | Se brancher sur un Chromium ouvert ; l'agent y ouvre son onglet et `close()` ne ferme que celui-ci |
 
 #### Cycle de vie
 
-- **`start() -> BrowserAgent`** : lance Camoufox, ouvre une page au viewport fixe et crée le dossier de logs. Renvoie `self`.
+- **`start() -> BrowserAgent`** : lance le navigateur (ou s'y branche par CDP), ouvre une page au viewport fixe et crée le dossier de logs. Renvoie `self`.
 - **`close()`** : ferme le navigateur et libère les ressources. Sans danger à appeler plusieurs fois.
 - **`__enter__()`** : appelle `start`.
 - **`__exit__(*exc)`** : appelle `close`.

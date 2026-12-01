@@ -50,3 +50,6 @@ OmniParser/
 *.code-workspace
 .DS_Store
 Thumbs.db
+
+# Profil du navigateur Chromium automatisé (cookies, sessions)
+.browser-profile/

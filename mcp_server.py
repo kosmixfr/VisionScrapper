@@ -1,6 +1,8 @@
 """Serveur MCP (stdio) exposant BrowserAgent : une IA peut naviguer sur internet.
 
-Le navigateur Camoufox est lancé à la première action et reste ouvert entre les appels.
+Le navigateur (par défaut le Chromium de l'utilisateur : Chrome, Edge, Brave… piloté par
+Playwright ; BROWSER=camoufox pour Camoufox) est lancé à la première action et reste ouvert
+entre les appels.
 Toutes les opérations Playwright passent par un thread unique (l'API sync de Playwright est
 liée au thread qui l'a démarrée).
 
@@ -16,6 +18,14 @@ Variables d'environnement (en plus de celles de browser_agent.py) :
     MCP_MAX_CHARS=4000    taille max (caractères) d'une sortie de browser_observe
     MCP_COORDS=0          1 = affiche les positions @ (x, y) des éléments
     MCP_MAX_LINKS=50      nombre max de liens listés par browser_links
+
+Navigateur (lues par browser_agent.py) :
+    BROWSER=chromium      chromium (défaut) | camoufox
+    BROWSER_PATH=         exécutable Chromium ; vide = navigateur par défaut s'il est Chromium,
+                          sinon Chrome / Edge / Brave / Chromium / Vivaldi installé
+    BROWSER_PROFILE=      profil persistant (défaut : .browser-profile/ à côté du script) ;
+                          default = profil habituel (branchement sur le navigateur ouvert)
+    BROWSER_CDP_URL=      ex. http://localhost:9222 : se brancher sur un navigateur déjà ouvert
 """
 from __future__ import annotations
 
@@ -54,7 +64,7 @@ MAX_LINKS = int(os.environ.get("MCP_MAX_LINKS", "50"))
 # place laissée au compteur de taille ajouté en fin de sortie
 _SIZE_TAG = 30
 
-INSTRUCTIONS = """Navigateur web piloté par vision (Camoufox + OmniParser).
+INSTRUCTIONS = """Navigateur web piloté par vision (Chromium/Camoufox + OmniParser).
 Boucle de travail :
 1. browser_goto(url) pour ouvrir une page (rapide, sans analyse visuelle).
 2. browser_observe() : liste numérotée des éléments de l'ÉCRAN VISIBLE, ex. `[7] icon clic 'Connexion'`
@@ -84,7 +94,8 @@ def _get_agent() -> BrowserAgent:
     global _agent
     if _agent is not None:
         try:
-            _agent.page.url  # navigateur toujours vivant ?
+            if _agent.page.is_closed():  # onglet ou fenêtre fermé par l'utilisateur ?
+                raise RuntimeError("page fermée")
         except Exception:
             _agent.close()
             _agent = None

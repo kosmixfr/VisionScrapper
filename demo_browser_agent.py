@@ -1,4 +1,4 @@
-"""Démo de BrowserAgent sans LLM : navigateur Camoufox + OmniParser.
+"""Démo de BrowserAgent sans LLM : navigateur Chromium (ou Camoufox) + OmniParser.
 
 Ouvre Wikipédia, observe la page, tape « Firefox » dans le champ de recherche,
 puis fait défiler la page. Les étapes sont enregistrées dans out/agent/.

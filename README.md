@@ -1,6 +1,6 @@
 # automatedBot
 
-Agent navigateur pour une IA : **Camoufox** pilote le navigateur (Firefox furtif), **OmniParser** (YOLO + Florence-2 + OCR) transforme l'écran en liste numérotée d'éléments cliquables. Voir [browser_agent.md](browser_agent.md) pour l'API.
+Agent navigateur pour une IA : **Playwright** pilote le navigateur Chromium de l'utilisateur (Chrome, Edge, Brave…, ou **Camoufox** en option), **OmniParser** (YOLO + Florence-2 + OCR) transforme l'écran en liste numérotée d'éléments cliquables. Voir [browser_agent.md](browser_agent.md) pour l'API.
 
 ## 1. Prérequis système
 
@@ -43,20 +43,48 @@ git clone https://github.com/microsoft/OmniParser.git OmniParser
 ### Dépendances Python
 
 ```bash
-pip install camoufox pillow numpy==1.26.4 opencv-python opencv-python-headless \
+pip install playwright pillow numpy==1.26.4 opencv-python opencv-python-headless \
     easyocr supervision==0.18.0 ultralytics==8.3.70 transformers \
     huggingface_hub accelerate timm einops==0.8.0 dill openai==1.3.5
 ```
 
 > `OmniParser/requirements.txt` contient aussi des paquets inutiles ici (gradio, azure, boto3, pyautogui…) : inutile de l'installer en entier.
 
-### Navigateur Camoufox
+### Navigateur
+
+Par défaut, l'agent pilote le **navigateur Chromium déjà installé** (Chrome, Edge, Brave, Chromium, Vivaldi) : le navigateur par défaut s'il est basé sur Chromium, sinon le premier trouvé. Rien à télécharger. Sans navigateur Chromium installé : `python -m playwright install chromium`.
+
+| Variable | Défaut | Rôle |
+|---|---|---|
+| `BROWSER` | `chromium` | `chromium` ou `camoufox` |
+| `BROWSER_PATH` | auto | Exécutable à utiliser (ex. `C:\Program Files\Google\Chrome\Application\chrome.exe`) |
+| `BROWSER_PROFILE` | `.browser-profile/` | Profil dédié et persistant (connexions gardées d'une session à l'autre), ou `default` pour votre profil habituel (voir ci-dessous) |
+| `BROWSER_CDP_URL` | vide | Se brancher sur un navigateur déjà ouvert au lieu d'en lancer un (voir ci-dessous) |
+
+#### Votre profil habituel (`BROWSER_PROFILE=default`)
+
+L'agent travaille alors dans **votre** navigateur, avec vos connexions, vos cookies et vos extensions, même si vos fenêtres sont ouvertes. Un profil ne pouvant être ouvert que par un seul processus, l'agent ne lance pas un second navigateur : il se branche sur celui qui est ouvert (et le lance normalement s'il est fermé), ouvre son propre onglet et ne ferme que celui-ci.
+
+Une fois pour toutes, dans le navigateur : ouvrir `brave://inspect/#remote-debugging` (`chrome://…` sous Chrome, `edge://…` sous Edge) et autoriser le débogage à distance. À chaque démarrage du serveur MCP, le navigateur demande d'autoriser la connexion : cliquer **Autoriser**.
+
+> L'IA a alors accès à tout le profil (onglets, cookies, sessions connectées). Un chemin vers le dossier de données (ex. `…\Brave-Browser\User Data` ou `…\User Data\Default`) équivaut à `default`.
+
+#### Navigateur lancé à la main
+
+Pour piloter un navigateur lancé avec un port de débogage et un profil à part, utiliser `BROWSER_CDP_URL=http://localhost:9222` (l'agent ouvre son propre onglet et ne ferme pas le navigateur) :
+
+```powershell
+& "C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe" --remote-debugging-port=9222 --user-data-dir="$env:LOCALAPPDATA\brave-agent"
+```
+
+#### Camoufox (optionnel)
 
 ```bash
+pip install camoufox
 python -m camoufox fetch
 ```
 
-Télécharge le binaire Firefox patché de Camoufox. Sous Linux, si des bibliothèques manquent (GTK, etc.), installer les paquets système correspondants (ex. Arch : `sudo pacman -S gtk3 libxt`; Debian/Ubuntu : `sudo apt install libgtk-3-0 libx11-xcb1 libasound2`).
+Puis `BROWSER=camoufox`. Télécharge le binaire Firefox patché de Camoufox. Sous Linux, si des bibliothèques manquent (GTK, etc.), installer les paquets système correspondants (ex. Arch : `sudo pacman -S gtk3 libxt`; Debian/Ubuntu : `sudo apt install libgtk-3-0 libx11-xcb1 libasound2`).
 
 ### Poids des modèles OmniParser
 
@@ -158,11 +186,13 @@ Dans `~/.config/opencode/opencode.json` :
 }
 ```
 
-Variables : `MCP_HEADLESS=1` (sans fenêtre, défaut 0), `MCP_WINDOW=1280x800`, `MCP_LOCALE=fr-FR`, `MCP_IMAGE_MAX=1600` (hauteur max des images renvoyées).
+Variables : `BROWSER*` (voir [Navigateur](#navigateur)), `MCP_HEADLESS=1` (sans fenêtre, défaut 0), `MCP_WINDOW=1280x800`, `MCP_LOCALE=fr-FR`, `MCP_IMAGE_MAX=1600` (hauteur max des images renvoyées).
 
 ## Dépannage
 
 - **`ModuleNotFoundError: util`** : le dossier `OmniParser/` est absent ou mal placé (doit être à côté de `browser_agent.py`).
 - **Erreur de poids / `model.pt` introuvable** : vérifier l'arborescence `OmniParser/weights/` ci-dessus.
 - **Lent** : utiliser un GPU, ou augmenter `BOX_THRESHOLD`, réduire `MAX_TILES`.
+- **« Débogage à distance inactif sur le profil… »** (`BROWSER_PROFILE=default`) : activer le débogage à distance sur `brave://inspect/#remote-debugging`, puis relancer l'action. Si rien ne se passe, une demande « Autoriser » attend sans doute dans la fenêtre du navigateur.
+- **Le navigateur Chromium ne démarre pas** : fermer les fenêtres restées ouvertes sur `.browser-profile/` (profil verrouillé), ou choisir un autre exécutable avec `BROWSER_PATH`.
 - **Camoufox ne démarre pas** : relancer `python -m camoufox fetch` et installer les bibliothèques système manquantes.
