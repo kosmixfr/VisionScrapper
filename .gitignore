@@ -1,0 +1,52 @@
+# Secrets et réglages locaux (identifiants Instagram, clés, etc.)
+.env
+.env.*
+!.env.example
+
+# Python : bytecode et caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Environnements virtuels
+.venv/
+venv/
+env/
+.venv_*
+*.egg-info/
+.eggs/
+
+# Sorties générées par les agents et scripts (captures, résultats)
+out/
+*.png
+!docs/**/*.png
+
+# Snapshots de dépendances locaux
+*.freeze.txt
+.venv_freeze_*.txt
+
+# Logs et fichiers temporaires
+*.log
+*.tmp
+*.bak
+*.swp
+*~
+
+# Navigateurs / caches de test
+.cache/
+.coverage
+htmlcov/
+
+# Dépôt tiers cloné (dépôt git imbriqué, poids de modèles, venv)
+OmniParser/
+
+# Éditeurs et OS
+.vscode/
+.idea/
+*.code-workspace
+.DS_Store
+Thumbs.db

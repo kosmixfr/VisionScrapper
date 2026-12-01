@@ -1,0 +1,171 @@
+# browser_agent.py
+
+Actions navigateur pour une IA : **Camoufox** pour piloter le navigateur, **OmniParser** pour comprendre l'écran.
+
+L'agent observe la page sous forme d'une liste numérotée d'éléments visibles (`[id]`), puis agit sur ces éléments par leur numéro ou par coordonnées.
+
+## Utilisation
+
+```python
+from browser_agent import BrowserAgent
+
+with BrowserAgent() as agent:
+    agent.goto("https://example.com")
+    obs = agent.observe()          # capture + liste numérotée des éléments à l'écran
+    agent.click(7)                 # clique l'élément n°7 de la dernière observation
+    agent.type_text("bonjour", submit=True)
+```
+
+## Prérequis
+
+- `camoufox` (navigateur, module `camoufox.sync_api`)
+- `PIL` (Pillow) et `torch`
+- Le dossier `OmniParser/` à côté de ce fichier, avec ses poids dans `OmniParser/weights/icon_caption_florence`
+
+## Variables d'environnement (`.env` ou shell)
+
+| Variable | Défaut | Rôle |
+|---|---|---|
+| `OCR_ENGINE` | `easyocr` | Moteur OCR : `easyocr` ou `paddleocr` ([PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)) |
+
+## Constantes
+
+| Nom | Valeur | Rôle |
+|---|---|---|
+| `ROOT` | dossier de ce fichier | Racine du projet |
+| `OMNI` | `ROOT / "OmniParser"` | Dossier d'OmniParser |
+
+---
+
+## Vision
+
+### `class Element` (dataclass)
+
+Élément d'interface détecté à l'écran (texte OCR ou icône), numéroté pour l'IA.
+
+| Champ | Type | Description |
+|---|---|---|
+| `id` | `int` | Numéro de l'élément dans l'observation courante |
+| `type` | `str` | `"text"` ou `"icon"` |
+| `content` | `str` | Texte OCR ou description de l'icône |
+| `interactive` | `bool` | `True` si l'élément est cliquable |
+| `bbox` | `tuple` | `(x1, y1, x2, y2)` en pixels CSS de la page |
+| `center` | `tuple` | `(x, y)` en pixels CSS de la page |
+
+#### `Element.line() -> str`
+
+Renvoie la ligne de description de l'élément, par exemple :
+
+```
+[7] icon clic 'Connexion' @ (640, 120)
+```
+
+Le marqueur `clic` n'apparaît que si l'élément est interactif.
+
+### `class ScreenParser`
+
+Charge OmniParser une seule fois et transforme une capture d'écran en éléments.
+
+#### `ScreenParser.__init__(device=None, box_threshold=0.05, iou_threshold=0.1)`
+
+Charge les modèles OmniParser : YOLO pour la détection des boîtes et Florence-2 pour la description des icônes.
+
+| Paramètre | Défaut | Description |
+|---|---|---|
+| `device` | `None` | `"cuda"` ou `"cpu"`. Détecté automatiquement si `None`. |
+| `box_threshold` | `0.05` | Seuil de confiance minimal des boîtes détectées |
+| `iou_threshold` | `0.1` | Seuil de chevauchement (IoU) pour fusionner les boîtes |
+
+#### `ScreenParser.parse(image) -> (Image, list)`
+
+Analyse une capture d'écran : OCR, détection des boîtes (YOLO) et description des icônes (Florence-2).
+
+- **Entrée** : `image` (PIL `Image`)
+- **Sortie** : un tuple `(image annotée, liste brute)`. L'image annotée porte les numéros. Chaque élément de la liste est un dict avec les clés `bbox` (ratio 0-1), `type`, `content` et `interactivity`.
+
+---
+
+## Navigateur
+
+### `class BrowserAgent`
+
+Pilote un navigateur Camoufox. Il observe l'écran et agit par numéro d'élément ou par coordonnées. S'utilise comme gestionnaire de contexte (`with BrowserAgent() as agent:`).
+
+#### `BrowserAgent.__init__(headless=False, window=(1280, 800), humanize=True, locale="fr-FR", parser=None, log_dir=ROOT/"out/agent")`
+
+Prépare l'agent sans lancer le navigateur (voir `start`).
+
+| Paramètre | Défaut | Description |
+|---|---|---|
+| `headless` | `False` | Navigateur sans fenêtre visible |
+| `window` | `(1280, 800)` | Taille fixe du viewport `(largeur, hauteur)` en pixels |
+| `humanize` | `True` | Mouvements de souris et frappe réalistes de Camoufox |
+| `locale` | `"fr-FR"` | Langue du navigateur |
+| `parser` | `None` | Instance de `ScreenParser` à réutiliser. Sinon créée à la première observation. |
+| `log_dir` | `ROOT/"out/agent"` | Dossier des captures annotées par étape. `None` désactive le log. |
+
+#### Cycle de vie
+
+- **`start() -> BrowserAgent`** : lance Camoufox, ouvre une page au viewport fixe et crée le dossier de logs. Renvoie `self`.
+- **`close()`** : ferme le navigateur et libère les ressources. Sans danger à appeler plusieurs fois.
+- **`__enter__()`** : appelle `start`.
+- **`__exit__(*exc)`** : appelle `close`.
+- **`parser` (propriété)** : renvoie le `ScreenParser`, chargé paresseusement à la première utilisation.
+
+> Le viewport est fixé pour éviter qu'un gestionnaire de fenêtres en tuiles (Wayland) réduise la page.
+
+#### Perception
+
+- **`screenshot(path=None) -> Image`** : capture la page courante en image PIL. L'enregistre dans `path` si fourni.
+
+- **`observe(full_page=True) -> str`** : capture la page, détecte les éléments et renvoie une description texte pour l'IA.
+  - Par défaut, défile de haut en bas (fenêtre ou conteneur interne) et analyse chaque écran ; les éléments hors cadre sont donc listés, avec des coordonnées de page entière (max `MAX_TILES` écrans, 15 par défaut, variable d'environnement). `full_page=False` n'analyse que l'écran visible.
+  - `click`, `hover` et `type_text` défilent automatiquement jusqu'à l'élément ; les éléments collés à l'écran (en-tête fixe) sont repérés (`Element.fixed`).
+  - Attend le chargement de la page (`_settle`).
+  - Remplace `self.elements`. Les numéros `[id]` ne sont valides que jusqu'à la prochaine observation.
+  - Incrémente `self.step`.
+  - Sauvegarde `step_NNN.png` dans `log_dir` si défini.
+  - Mémorise l'image annotée dans `self.last_annotated`.
+
+- **`describe() -> str`** : renvoie l'URL, le titre et la liste des éléments connus, sans nouvelle capture.
+
+- **`find(text) -> Element | None`** : renvoie le premier élément dont le contenu contient `text` (insensible à la casse), ou `None`.
+- **`find_fuzzy(text, cutoff=0.6) -> Element | None`** : recherche floue, pour quand le texte n'est pas exact. Renvoie l'élément le plus ressemblant, si son score atteint `cutoff` (entre 0 et 1), sinon `None`. Ignore la casse et les accents, tolère les fautes de frappe et les mots dans un autre ordre. Un contenu qui contient `text` obtient 1.0.
+
+#### Actions
+
+Les actions qui cherchent un élément lèvent `ValueError` si son `id` n'existe pas dans la dernière observation.
+
+- **`goto(url) -> str`** : ouvre l'URL et attend le DOM. Ajoute `https://` si aucun schéma n'est donné.
+- **`back() -> str`** : revient à la page précédente.
+- **`reload() -> str`** : recharge la page courante.
+- **`click(element_id, double=False) -> str`** : clique au centre de l'élément.
+- **`click_xy(x, y, double=False) -> str`** : clique aux coordonnées de la page, en pixels CSS.
+- **`hover(element_id) -> str`** : déplace la souris sur l'élément sans cliquer.
+- **`type_text(text, element_id=None, clear=False, submit=False, delay_ms=40) -> str`** : saisit le texte au clavier.
+  - `element_id` : clique d'abord ce champ.
+  - `clear` : vide le champ avant (Ctrl+A puis Retour arrière). Sous macOS, Cmd serait nécessaire.
+  - `submit` : appuie sur Entrée après la saisie.
+- **`press(key) -> str`** : appuie sur une touche Playwright, par exemple `Enter`, `Escape`, `Tab`, `ArrowDown`, `Control+L`.
+- **`scroll(direction="down", amount=600) -> str`** : fait défiler la page de `amount` pixels. `direction` vaut `up`, `down`, `left` ou `right`. Le défilement se fait au centre du viewport. Une direction inconnue ne fait rien.
+- **`wait(seconds=1.0) -> str`** : met en pause pendant `seconds` secondes.
+
+#### Accès direct à la page
+
+Pour ce que les actions de haut niveau ne couvrent pas, on accède directement à la page Playwright. Ces méthodes lèvent `RuntimeError` si le navigateur n'est pas lancé.
+
+- **`page` (propriété)** : renvoie l'objet `Page` Playwright sous-jacent. Toute l'API Playwright reste disponible (`agent.page.get_by_role(...)`, `agent.page.wait_for_url(...)`, etc.).
+- **`evaluate(script, arg=None) -> Any`** : exécute du JavaScript dans la page et renvoie son résultat, par exemple `agent.evaluate("document.title")`.
+- **`locator(selector) -> Locator`** : locator Playwright sur un sélecteur CSS, XPath ou texte, par exemple `agent.locator("#login").fill("bob")`.
+- **`html() -> str`** : HTML complet de la page courante.
+- **`wait_for(selector, timeout_ms=10000, state="visible")`** : attend qu'un élément atteigne `state` (`visible`, `attached`, `hidden`, `detached`).
+
+> Les éléments trouvés par ces méthodes ne sont pas numérotés et n'entrent pas dans `self.elements`. Les numéros `[id]` restent liés à la dernière `observe()`.
+
+#### Méthodes privées
+
+- **`_viewport() -> (int, int)`** (privée) : taille du viewport en pixels.
+- **`_settle(timeout_ms=5000)`** (privée) : laisse démarrer une éventuelle navigation, puis attend les états `load` et `networkidle`.
+- **`_element(element_id) -> Element`** (privée) : renvoie l'élément de la dernière observation. Lève `ValueError` s'il n'existe pas.
+
+---
