@@ -137,6 +137,29 @@ with BrowserAgent() as agent:
     agent.click(7)
 ```
 
+## 6. Serveur MCP (opencode, Claude Code…)
+
+`mcp_server.py` expose `BrowserAgent` en serveur MCP (stdio) pour qu'une IA navigue sur internet : `browser_goto`, `browser_observe`, `browser_click`, `browser_type`, `browser_press`, `browser_scroll`, `browser_read_text`, `browser_screenshot`, `browser_find`, `browser_evaluate`… Le navigateur se lance au premier appel et reste ouvert.
+
+```bash
+pip install mcp
+```
+
+Dans `~/.config/opencode/opencode.json` :
+
+```json
+"mcp": {
+  "browser-agent": {
+    "type": "local",
+    "command": ["/chemin/vers/.venv/bin/python", "/chemin/vers/automatedBot/mcp_server.py"],
+    "enabled": true,
+    "timeout": 30000
+  }
+}
+```
+
+Variables : `MCP_HEADLESS=1` (sans fenêtre, défaut 0), `MCP_WINDOW=1280x800`, `MCP_LOCALE=fr-FR`, `MCP_IMAGE_MAX=1600` (hauteur max des images renvoyées).
+
 ## Dépannage
 
 - **`ModuleNotFoundError: util`** : le dossier `OmniParser/` est absent ou mal placé (doit être à côté de `browser_agent.py`).
