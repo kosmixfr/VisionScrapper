@@ -46,7 +46,7 @@ IMAGE_MAX = int(os.environ.get("MCP_IMAGE_MAX", "1600"))
 
 INSTRUCTIONS = """Navigateur web piloté par vision (Camoufox + OmniParser).
 Boucle de travail :
-1. browser_goto(url) pour ouvrir une page.
+1. browser_goto(url) pour ouvrir une page (rapide, sans analyse visuelle).
 2. browser_observe() : renvoie la liste numérotée des éléments visibles, ex. `[7] icon clic 'Connexion' @ (640, 120)`.
 3. Agir par numéro : browser_click(7), browser_type(text, element_id=3, submit=True), browser_scroll…
 4. Les numéros [id] ne valent que pour la DERNIÈRE observation : après une action qui change la page,
@@ -109,8 +109,12 @@ def _after(agent: BrowserAgent, msg: str, observe: bool) -> str:
 
 # --------------------------------------------------------------------------- outils
 @mcp.tool(structured_output=False)
-async def browser_goto(url: str, observe: bool = True) -> str:
-    """Ouvre une URL (https:// ajouté si absent). Par défaut, renvoie aussi l'observation de la page."""
+async def browser_goto(url: str, observe: bool = False) -> str:
+    """Ouvre une URL (https:// ajouté si absent) et renvoie l'URL finale.
+
+    observe=True ajoute l'analyse visuelle de toute la page (lent : peut dépasser le délai du client MCP).
+    Sinon, appelle browser_observe() ensuite.
+    """
     return await _run(lambda a: _after(a, a.goto(url), observe))
 
 
@@ -128,20 +132,6 @@ async def browser_observe(full_page: bool = True, with_image: bool = False) -> l
     return await _run(go)
 
 
-@mcp.tool(structured_output=False)
-async def browser_screenshot() -> list:
-    """Capture brute de l'écran visible (sans analyse ni numéros). Coordonnées = celles de browser_click_xy."""
-    return await _run(lambda a: [f"URL: {a.page.url}", _png(a.screenshot())])
-
-
-@mcp.tool(structured_output=False)
-async def browser_read_text(max_chars: int = 20000) -> str:
-    """Texte lisible de la page (document.body.innerText), sans vision. Idéal pour lire un article ou des résultats."""
-    def go(a: BrowserAgent):
-        text = a.evaluate("() => document.body ? document.body.innerText : ''") or ""
-        cut = f"\n… (tronqué, {len(text)} caractères au total)" if len(text) > max_chars else ""
-        return f"URL: {a.page.url}\nTitre: {a.page.title()}\n\n{text[:max_chars]}{cut}"
-    return await _run(go)
 
 
 @mcp.tool(structured_output=False)
@@ -159,16 +149,15 @@ async def browser_click(element_id: int, double: bool = False, observe: bool = F
     return await _run(lambda a: _after(a, a.click(element_id, double=double), observe))
 
 
-@mcp.tool(structured_output=False)
-async def browser_click_xy(x: int, y: int, double: bool = False, observe: bool = False) -> str:
-    """Clique aux coordonnées (x, y) de l'écran visible, en pixels CSS (comme sur browser_screenshot)."""
-    return await _run(lambda a: _after(a, a.click_xy(x, y, double=double), observe))
+
 
 
 @mcp.tool(structured_output=False)
 async def browser_hover(element_id: int, observe: bool = False) -> str:
     """Survole l'élément [element_id] (menus déroulants, infobulles)."""
     return await _run(lambda a: _after(a, a.hover(element_id), observe))
+
+
 
 
 @mcp.tool(structured_output=False)
@@ -183,10 +172,14 @@ async def browser_type(text: str, element_id: int | None = None, clear: bool = F
         a, a.type_text(text, element_id=element_id, clear=clear, submit=submit), observe))
 
 
+
+
 @mcp.tool(structured_output=False)
 async def browser_press(key: str, observe: bool = False) -> str:
     """Appuie sur une touche : Enter, Escape, Tab, ArrowDown, Backspace, Control+A, etc."""
     return await _run(lambda a: _after(a, a.press(key), observe))
+
+
 
 
 @mcp.tool(structured_output=False)
@@ -195,10 +188,13 @@ async def browser_scroll(direction: str = "down", amount: int = 600, observe: bo
     return await _run(lambda a: _after(a, a.scroll(direction, amount), observe))
 
 
+
 @mcp.tool(structured_output=False)
 async def browser_back(observe: bool = False) -> str:
     """Revient à la page précédente."""
     return await _run(lambda a: _after(a, a.back(), observe))
+
+
 
 
 @mcp.tool(structured_output=False)
@@ -212,15 +208,6 @@ async def browser_wait(seconds: float = 1.0, observe: bool = False) -> str:
     """Attend `seconds` secondes (chargement lent, animation)."""
     return await _run(lambda a: _after(a, a.wait(min(seconds, 30.0)), observe))
 
-
-# @mcp.tool(structured_output=False)
-# async def browser_evaluate(script: str, arg: object = None) -> str:
-#     """Exécute du JavaScript dans la page et renvoie le résultat. Ex. "() => document.title".
-
-#     `arg` est transmis comme unique argument au script, ce qui évite d'injecter des valeurs
-#     dans le code (ex. script="u => fetch(u).then(r => r.text())", arg="https://exemple.fr").
-#     """
-#     return await _run(lambda a: repr(a.evaluate(script, arg)))
 
 
 @mcp.tool(structured_output=False)

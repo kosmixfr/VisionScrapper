@@ -608,7 +608,8 @@ class BrowserAgent:
 
     def _scroll_info(self) -> tuple:
         """(scrollTop, hauteur totale, haut visible, bas visible) de la zone qui défile."""
-        return tuple(self._evaluate_stable(_JS_SCROLL_INFO))
+        # le navigateur renvoie des flottants (scrollTop fractionnaire, DPI) : PIL et range() veulent des entiers
+        return tuple(int(round(v)) for v in self._evaluate_stable(_JS_SCROLL_INFO))
 
     def _scroll_set(self, y: int) -> int:
         """Fait défiler la zone principale à `y` (clampé par le navigateur) ; renvoie la position réelle."""
@@ -733,7 +734,7 @@ class BrowserAgent:
         tiles = [(off, img if img.width == vw else
                   img.resize((vw, round(img.height * vw / img.width)), Image.LANCZOS), p)
                  for off, img, p in tiles]
-        height = max(off - origin + img.height for off, img, _ in tiles)
+        height = int(max(off - origin + img.height for off, img, _ in tiles))
         canvas = Image.new("RGB", (vw, height))
         for off, img, _ in tiles:
             canvas.paste(img.convert("RGB"), (0, off - origin))
