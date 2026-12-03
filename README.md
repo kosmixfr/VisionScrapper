@@ -5,11 +5,31 @@ Agent navigateur pour une IA : **Patchright** (Playwright patché anti-détectio
 ## 1. Prérequis système
 
 - Linux / macOS / Windows, ~10 Go d'espace disque (PyTorch, modèles, navigateur)
-- **Python 3.10 – 3.12 recommandé** (le projet a été développé avec 3.14, mais `torch`, `paddlepaddle` et `ultralytics` supportent mal les versions très récentes ; en cas d'échec d'installation, utiliser 3.12)
+- **Python 3.12** (sous 3.15, `torch` plante dès que plusieurs threads l'utilisent et `paddlepaddle` n'existe pas)
 - `git`
 - Optionnel : GPU NVIDIA + pilotes CUDA (beaucoup plus rapide ; sinon le CPU est utilisé automatiquement)
 
 ## 2. Installation
+
+### Automatique (recommandé)
+
+Depuis le clone du dépôt :
+
+```powershell
+# Windows
+powershell -ExecutionPolicy Bypass -File .\setup.ps1
+```
+
+```bash
+# Linux / macOS
+./setup.sh
+```
+
+Le script trouve Python 3.12, crée `.venv`, installe PyTorch (CUDA si un GPU NVIDIA est détecté, sinon CPU) et `requirements.txt`, clone OmniParser, le patche (`setup_omniparser.py` : OCR chargés à la demande), télécharge les poids (~1,4 Go) et crée `.env` depuis `.env.example`. Relancer ne refait que ce qui manque. Options : `-Cpu` / `--cpu`, `-Python <chemin>` / `--python <chemin>`, `-Recreate` / `--recreate`, `-NoWeights` / `--no-weights`.
+
+### Manuelle
+
+Les étapes ci-dessous détaillent ce que fait le script.
 
 ```bash
 git clone <url-du-depot> automatedBot
@@ -28,8 +48,8 @@ Choisir la commande adaptée sur <https://pytorch.org/get-started/locally/>. Exe
 # CPU uniquement
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
 
-# GPU NVIDIA (CUDA 12.x)
-pip install torch torchvision
+# GPU NVIDIA (CUDA 13)
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu130
 ```
 
 ### OmniParser (dépôt tiers, non versionné)
@@ -43,9 +63,8 @@ git clone https://github.com/microsoft/OmniParser.git OmniParser
 ### Dépendances Python
 
 ```bash
-pip install patchright pillow numpy==1.26.4 opencv-python opencv-python-headless \
-    easyocr supervision==0.18.0 ultralytics==8.3.70 transformers \
-    huggingface_hub accelerate timm einops==0.8.0 dill openai==1.3.5
+pip install --prefer-binary -r requirements.txt
+python setup_omniparser.py     # patche OmniParser/util/utils.py et télécharge les poids
 ```
 
 > `OmniParser/requirements.txt` contient aussi des paquets inutiles ici (gradio, azure, boto3, pyautogui…) : inutile de l'installer en entier.
@@ -113,13 +132,7 @@ mv OmniParser/weights/icon_caption OmniParser/weights/icon_caption_florence
 
 ### OCR (optionnel : PaddleOCR)
 
-EasyOCR (installé ci-dessus) est le moteur par défaut. Pour PaddleOCR :
-
-```bash
-pip install paddlepaddle paddleocr      # ou paddlepaddle-gpu
-```
-
-puis `OCR_ENGINE=paddleocr` dans `.env`.
+EasyOCR est le moteur par défaut. PaddleOCR est installé par `requirements.txt` (`paddlepaddle==2.6.2` : la 3.x casse `paddleocr` 2.x) ; l'activer avec `OCR_ENGINE=paddleocr` dans `.env`.
 
 ## 3. Configuration (`.env`)
 
