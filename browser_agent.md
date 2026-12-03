@@ -1,6 +1,6 @@
 # browser_agent.py
 
-Actions navigateur pour une IA : **Playwright** pour piloter le navigateur Chromium de l'utilisateur (ou **Camoufox**), **OmniParser** pour comprendre l'écran.
+Actions navigateur pour une IA : **Patchright** (Playwright patché anti-détection) pour piloter le navigateur Chromium de l'utilisateur (ou **Camoufox**), **OmniParser** pour comprendre l'écran.
 
 L'agent observe la page sous forme d'une liste numérotée d'éléments visibles (`[id]`), puis agit sur ces éléments par leur numéro ou par coordonnées.
 
@@ -18,7 +18,7 @@ with BrowserAgent() as agent:
 
 ## Prérequis
 
-- `playwright` (pilote le navigateur Chromium installé) ; `camoufox` seulement avec `BROWSER=camoufox`
+- `patchright` (pilote le navigateur Chromium installé) ; `camoufox` seulement avec `BROWSER=camoufox`
 - `PIL` (Pillow) et `torch`
 - Le dossier `OmniParser/` à côté de ce fichier, avec ses poids dans `OmniParser/weights/icon_caption_florence`
 
@@ -168,17 +168,17 @@ Les actions qui cherchent un élément lèvent `ValueError` si son `id` n'existe
   - `element_id` : clique d'abord ce champ.
   - `clear` : vide le champ avant (Ctrl+A puis Retour arrière). Sous macOS, Cmd serait nécessaire.
   - `submit` : appuie sur Entrée après la saisie.
-- **`press(key) -> str`** : appuie sur une touche Playwright, par exemple `Enter`, `Escape`, `Tab`, `ArrowDown`, `Control+L`.
+- **`press(key) -> str`** : appuie sur une touche Patchright, par exemple `Enter`, `Escape`, `Tab`, `ArrowDown`, `Control+L`.
 - **`scroll(direction="down", amount=600) -> str`** : fait défiler la page de `amount` pixels. `direction` vaut `up`, `down`, `left` ou `right`. Le défilement se fait au centre du viewport. Une direction inconnue ne fait rien.
 - **`wait(seconds=1.0) -> str`** : met en pause pendant `seconds` secondes.
 
 #### Accès direct à la page
 
-Pour ce que les actions de haut niveau ne couvrent pas, on accède directement à la page Playwright. Ces méthodes lèvent `RuntimeError` si le navigateur n'est pas lancé.
+Pour ce que les actions de haut niveau ne couvrent pas, on accède directement à la page Patchright. Ces méthodes lèvent `RuntimeError` si le navigateur n'est pas lancé.
 
-- **`page` (propriété)** : renvoie l'objet `Page` Playwright sous-jacent. Toute l'API Playwright reste disponible (`agent.page.get_by_role(...)`, `agent.page.wait_for_url(...)`, etc.).
+- **`page` (propriété)** : renvoie l'objet `Page` Patchright sous-jacent. Toute l'API Patchright reste disponible (`agent.page.get_by_role(...)`, `agent.page.wait_for_url(...)`, etc.).
 - **`evaluate(script, arg=None) -> Any`** : exécute du JavaScript dans la page et renvoie son résultat, par exemple `agent.evaluate("document.title")`.
-- **`locator(selector) -> Locator`** : locator Playwright sur un sélecteur CSS, XPath ou texte, par exemple `agent.locator("#login").fill("bob")`.
+- **`locator(selector) -> Locator`** : locator Patchright sur un sélecteur CSS, XPath ou texte, par exemple `agent.locator("#login").fill("bob")`.
 - **`html() -> str`** : HTML complet de la page courante.
 - **`wait_for(selector, timeout_ms=10000, state="visible")`** : attend qu'un élément atteigne `state` (`visible`, `attached`, `hidden`, `detached`).
 

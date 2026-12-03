@@ -1,6 +1,6 @@
 # automatedBot
 
-Agent navigateur pour une IA : **Playwright** pilote le navigateur Chromium de l'utilisateur (Chrome, Edge, Brave…, ou **Camoufox** en option), **OmniParser** (YOLO + Florence-2 + OCR) transforme l'écran en liste numérotée d'éléments cliquables. Voir [browser_agent.md](browser_agent.md) pour l'API.
+Agent navigateur pour une IA : **Patchright** (Playwright patché anti-détection) pilote le navigateur Chromium de l'utilisateur (Chrome, Edge, Brave…, ou **Camoufox** en option), **OmniParser** (YOLO + Florence-2 + OCR) transforme l'écran en liste numérotée d'éléments cliquables. Voir [browser_agent.md](browser_agent.md) pour l'API.
 
 ## 1. Prérequis système
 
@@ -43,7 +43,7 @@ git clone https://github.com/microsoft/OmniParser.git OmniParser
 ### Dépendances Python
 
 ```bash
-pip install playwright pillow numpy==1.26.4 opencv-python opencv-python-headless \
+pip install patchright pillow numpy==1.26.4 opencv-python opencv-python-headless \
     easyocr supervision==0.18.0 ultralytics==8.3.70 transformers \
     huggingface_hub accelerate timm einops==0.8.0 dill openai==1.3.5
 ```
@@ -52,7 +52,7 @@ pip install playwright pillow numpy==1.26.4 opencv-python opencv-python-headless
 
 ### Navigateur
 
-Par défaut, l'agent pilote le **navigateur Chromium déjà installé** (Chrome, Edge, Brave, Chromium, Vivaldi) : le navigateur par défaut s'il est basé sur Chromium, sinon le premier trouvé. Rien à télécharger. Sans navigateur Chromium installé : `python -m playwright install chromium`.
+Par défaut, l'agent pilote le **navigateur Chromium déjà installé** (Chrome, Edge, Brave, Chromium, Vivaldi) : le navigateur par défaut s'il est basé sur Chromium, sinon le premier trouvé. Rien à télécharger. Sans navigateur Chromium installé : `python -m patchright install chromium`.
 
 | Variable | Défaut | Rôle |
 |---|---|---|

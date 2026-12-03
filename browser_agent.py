@@ -335,23 +335,24 @@ _JS_FIND_SCROLLER = """() => {
   if (best) { best.setAttribute('data-ba-scroller', ''); return 'element'; }
   return 'none';
 }"""
-# Injecté dans chaque document dès sa création : date de la dernière modification du DOM
-# (les changements du seul attribut `style`, typiques des animations JS, sont ignorés)
-_JS_INIT_MUTATIONS = """(() => {
-  window.__baLastMut = performance.now();
-  new MutationObserver(recs => {
-    if (recs.some(r => r.type !== 'attributes' || r.attributeName !== 'style'))
-      window.__baLastMut = performance.now();
-  }).observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
-})();"""
 # [ms depuis la dernière modification du DOM, une image visible encore en chargement, readyState]
+# L'observateur est posé au premier appel dans chaque document, depuis le monde JS isolé de
+# Patchright : aucun script injecté ni variable visible par la page (les changements du seul
+# attribut `style`, typiques des animations JS, sont ignorés)
 _JS_PAGE_STATE = """() => {
+  if (window.__baLastMut === undefined) {
+    window.__baLastMut = performance.now();
+    new MutationObserver(recs => {
+      if (recs.some(r => r.type !== 'attributes' || r.attributeName !== 'style'))
+        window.__baLastMut = performance.now();
+    }).observe(document, {subtree: true, childList: true, attributes: true, characterData: true});
+  }
   const pendingImg = Array.from(document.images).some(i => {
     if (i.complete) return false;
     const r = i.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < innerHeight;
   });
-  return [performance.now() - (window.__baLastMut ?? 0), pendingImg, document.readyState];
+  return [performance.now() - window.__baLastMut, pendingImg, document.readyState];
 }"""
 # Types de requêtes qui retardent la stabilité (les images sont suivies côté page, seulement si visibles)
 _TRACKED_REQUESTS = {"document", "xhr", "fetch", "script", "stylesheet", "font"}
@@ -601,7 +602,7 @@ def _chromium_candidates() -> list[str]:
 def find_chromium() -> str | None:
     """Navigateur Chromium de l'utilisateur : BROWSER_PATH, sinon le navigateur par défaut s'il est
     basé sur Chromium, sinon le premier Chrome/Edge/Brave/Chromium/Vivaldi installé.
-    None = aucun trouvé (Playwright utilisera alors son propre Chromium, s'il est installé)."""
+    None = aucun trouvé (Patchright utilisera alors son propre Chromium, s'il est installé)."""
     explicit = os.environ.get("BROWSER_PATH", "").strip().strip('"')
     if explicit:
         if not Path(explicit).is_file():
@@ -790,8 +791,8 @@ class BrowserAgent:
         self._page = self.browser.new_page(viewport={"width": w, "height": h})
 
     def _start_chromium(self, w: int, h: int):
-        """Lance le Chromium de l'utilisateur via Playwright (ou s'y branche par CDP) et ouvre une page."""
-        from playwright.sync_api import sync_playwright
+        """Lance le Chromium de l'utilisateur via Patchright (ou s'y branche par CDP) et ouvre une page."""
+        from patchright.sync_api import sync_playwright
         exe = self.executable_path or find_chromium()
         endpoint = self.cdp_url
         root = None if endpoint else real_profile_root(self.profile_dir, exe)
@@ -810,27 +811,25 @@ class BrowserAgent:
             print(f"[browser] branché sur {'le profil ' + str(root) if root else endpoint}")
             return
         locale = self.opts["locale"]
+        # les drapeaux anti-détection (AutomationControlled, enable-automation...) sont gérés par Patchright
         args = [
-            # pas de navigator.webdriver ni de bandeau « contrôlé par un logiciel automatisé »
-            "--disable-blink-features=AutomationControlled",
             f"--lang={locale}",
             f"--window-size={w + 16},{h + 140}",      # fenêtre ajustée au viewport (+ barres)
         ]
         opts = dict(executable_path=exe, headless=self.opts["headless"], locale=locale,
                     viewport={"width": w, "height": h}, args=args,
-                    ignore_default_args=["--enable-automation"], accept_downloads=True)
+                    accept_downloads=True)
         if self.profile_dir:
             Path(self.profile_dir).mkdir(parents=True, exist_ok=True)
             self.context = self._pw.chromium.launch_persistent_context(str(self.profile_dir), **opts)
         else:
             self.browser = self._pw.chromium.launch(
-                **{k: v for k, v in opts.items() if k in ("executable_path", "headless", "args",
-                                                          "ignore_default_args")})
+                **{k: v for k, v in opts.items() if k in ("executable_path", "headless", "args")})
             self.context = self.browser.new_context(
                 locale=locale, viewport={"width": w, "height": h}, accept_downloads=True)
         # le contexte persistant ouvre déjà un onglet vide : on le réutilise
         self._page = self.context.pages[0] if self.context.pages else self.context.new_page()
-        print(f"[browser] {exe or 'Chromium de Playwright'} (profil : {self.profile_dir or 'temporaire'})")
+        print(f"[browser] {exe or 'Chromium de Patchright'} (profil : {self.profile_dir or 'temporaire'})")
 
     @staticmethod
     def _user_browser_endpoint(exe: str | None, root: Path, wait_s: float = 30.0) -> str:
@@ -897,10 +896,10 @@ class BrowserAgent:
                 self._parser = _load_parser_warm()
         return self._parser
 
-    # ---- accès direct à la page (Playwright)
+    # ---- accès direct à la page (Patchright)
     @property
     def page(self):
-        """Objet `Page` Playwright sous-jacent, pour les cas que les actions de haut niveau ne couvrent pas.
+        """Objet `Page` Patchright sous-jacent, pour les cas que les actions de haut niveau ne couvrent pas.
 
         Lève `RuntimeError` si le navigateur n'est pas lancé (appeler `start` ou utiliser `with`).
         """
@@ -909,11 +908,13 @@ class BrowserAgent:
         return self._page
 
     def evaluate(self, script: str, arg=None):
-        """Exécute du JavaScript dans la page et renvoie son résultat (sérialisé en Python)."""
+        """Exécute du JavaScript dans la page et renvoie son résultat (sérialisé en Python).
+
+        Le script tourne dans un monde isolé : il voit le DOM, pas les variables JS de la page."""
         return self.page.evaluate(script, arg)
 
     def locator(self, selector: str):
-        """Locator Playwright sur un sélecteur CSS, XPath ou texte (ex. `"text=Connexion"`, `"#login"`)."""
+        """Locator Patchright sur un sélecteur CSS, XPath ou texte (ex. `"text=Connexion"`, `"#login"`)."""
         return self.page.locator(selector)
 
     def html(self) -> str:
@@ -995,7 +996,7 @@ class BrowserAgent:
     def _evaluate_stable(self, script: str, arg=None, retries: int = 3):
         """`page.evaluate` qui survit à une navigation en cours (page rechargée ou redirigée).
 
-        Playwright lève « Execution context was destroyed » si la page change pendant le script :
+        Patchright lève « Execution context was destroyed » si la page change pendant le script :
         on attend alors la fin du chargement de la nouvelle page et on relance le script.
         """
         for attempt in range(retries + 1):
@@ -1051,7 +1052,7 @@ class BrowserAgent:
 
         # Plusieurs écrans : on défile du haut vers le bas avec un recouvrement de 30 %.
         # L'analyse OmniParser (GPU) d'un écran tourne dans un thread pendant que le thread
-        # principal (seul autorisé à piloter Playwright) défile et capture l'écran suivant.
+        # principal (seul autorisé à piloter le navigateur) défile et capture l'écran suivant.
         step = max(int(view_h * 0.7), 1)
         shots, y = [], 0                              # (offset, capture, future des éléments parsés)
         try:
@@ -1435,12 +1436,12 @@ class BrowserAgent:
         """
         return self.type_text(text, element_id, clear=True, submit=submit)
 
-    # noms courts acceptés par `press`, traduits en noms de touches Playwright
+    # noms courts acceptés par `press`, traduits en noms de touches Patchright
     _KEY_ALIASES = {"Down": "ArrowDown", "Up": "ArrowUp", "Left": "ArrowLeft", "Right": "ArrowRight",
                     "Return": "Enter", "Esc": "Escape"}
 
     def press(self, key: str) -> str:
-        """Touche Playwright : Enter, Escape, Tab, ArrowDown, Control+L, etc.
+        """Touche Patchright : Enter, Escape, Tab, ArrowDown, Control+L, etc.
 
         Les noms courts `Down`, `Up`, `Left`, `Right`, `Return`, `Esc` sont acceptés (traduits).
         """
@@ -1480,8 +1481,8 @@ class BrowserAgent:
             time.sleep(extra)
 
     def _watch_activity(self, page):
-        """Suit l'activité de `page` pour `_settle` : modifications du DOM (script injecté) et
-        requêtes réseau en cours (événements Playwright)."""
+        """Suit l'activité de `page` pour `_settle` : modifications du DOM (voir `_JS_PAGE_STATE`) et
+        requêtes réseau en cours (événements Patchright)."""
         self._inflight: dict = {}                     # requête -> instant de départ
         self._last_net = time.monotonic()
 
@@ -1494,7 +1495,6 @@ class BrowserAgent:
             if self._inflight.pop(req, None) is not None:
                 self._last_net = time.monotonic()
 
-        page.add_init_script(_JS_INIT_MUTATIONS)
         page.on("request", started)
         page.on("requestfinished", ended)
         page.on("requestfailed", ended)
@@ -1504,7 +1504,7 @@ class BrowserAgent:
         la page soit stable : DOM inchangé et aucune requête utile depuis SETTLE_QUIET_MS, images
         visibles chargées. Borné à SETTLE_IDLE_MS.
 
-        Remplace `networkidle` de Playwright, qui exige 500 ms sans aucune connexion et n'arrive
+        Remplace `networkidle` de Patchright, qui exige 500 ms sans aucune connexion et n'arrive
         jamais sur les sites qui gardent des connexions ouvertes (Instagram, Google, analytics) :
         il coûtait 0,5 à 1,5 s par observation. Ici les requêtes ouvertes depuis plus de
         `_LONG_REQUEST_S` (long-polling, streaming) sont ignorées.
@@ -1529,5 +1529,5 @@ class BrowserAgent:
             if (ready == "complete" and dom_quiet_ms >= SETTLE_QUIET_MS and not img_pending
                     and not net_busy and now - self._last_net >= quiet):
                 break
-            self._page.wait_for_timeout(30)           # laisse Playwright traiter les événements réseau
+            self._page.wait_for_timeout(30)           # laisse Patchright traiter les événements réseau
         self._wait_paint()

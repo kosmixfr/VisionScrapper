@@ -1,9 +1,9 @@
 """Serveur MCP (stdio) exposant BrowserAgent : une IA peut naviguer sur internet.
 
 Le navigateur (par défaut le Chromium de l'utilisateur : Chrome, Edge, Brave… piloté par
-Playwright ; BROWSER=camoufox pour Camoufox) est lancé à la première action et reste ouvert
+Patchright ; BROWSER=camoufox pour Camoufox) est lancé à la première action et reste ouvert
 entre les appels.
-Toutes les opérations Playwright passent par un thread unique (l'API sync de Playwright est
+Toutes les opérations navigateur passent par un thread unique (l'API sync de Patchright est
 liée au thread qui l'a démarrée).
 
 Usage :
