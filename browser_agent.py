@@ -71,7 +71,10 @@ BROWSER_PROFILE = os.environ.get("BROWSER_PROFILE", "").strip().strip('"') or st
 # Se brancher sur un Chromium déjà lancé avec --remote-debugging-port (ex. http://localhost:9222)
 BROWSER_CDP_URL = os.environ.get("BROWSER_CDP_URL", "").strip()
 if BROWSER not in ("chromium", "camoufox"):
-    raise ValueError(f"BROWSER={BROWSER!r} inconnu : utiliser 'chromium' ou 'camoufox'")
+    # $BROWSER est aussi une variable système (ex. "firefox", "xdg-open") : ne pas planter
+    print(f"[browser_agent] BROWSER={BROWSER!r} ignoré (valeurs : chromium | camoufox) -> chromium",
+          file=sys.stderr)
+    BROWSER = "chromium"
 if OCR_ENGINE not in ("easyocr", "paddleocr"):
     raise ValueError(f"OCR_ENGINE invalide : {OCR_ENGINE!r} (attendu : easyocr ou paddleocr)")
 
@@ -87,6 +90,9 @@ class Element:
     bbox: tuple          # (x1, y1, x2, y2) en pixels CSS de la page ENTIÈRE (pas seulement de l'écran visible)
     center: tuple        # (x, y) en pixels CSS de la page entière
     fixed: bool = False  # élément collé à l'écran (en-tête fixe...) : coordonnées relatives au viewport
+    # clé de l'ancre DOM (nœud sous la box au moment de la capture) : les actions relisent sa
+    # position réelle au lieu de recalculer le défilement ; None = pas d'ancre, coordonnées seules
+    anchor: str | None = None
 
     def line(self) -> str:
         """Ligne de description, ex. `[7] icon clic 'Connexion' @ (640, 120)`."""
@@ -386,6 +392,93 @@ _JS_FINGERPRINT = """() => {
   for (let i = 0; i < t.length; i++) h = (Math.imul(h, 31) + t.charCodeAt(i)) | 0;
   return [location.href, Math.round(s.scrollTop), document.getElementsByTagName('*').length,
           t.length, h, innerWidth, innerHeight];
+}"""
+# Ancres DOM : relie chaque box détectée au nœud qu'elle recouvre, pour relire sa position au
+# moment d'agir (insensible au défilement et aux petits décalages de mise en page).
+# arg = {groups: [[scrollTop | null, [[clé, x, y, largeur box, hauteur box], ...]], ...], start}
+# (x, y) : centre de la box dans le viewport quand la zone qui défile est à scrollTop.
+# Remplace les ancres précédentes ; renvoie la liste des clés ancrées.
+_JS_ANCHOR_TAG = """({groups, start}) => {
+  const norm = t => (t || '').replace(/\\s+/g, ' ').trim();
+  const A = window.__baAnchors = new Map();
+  const s = document.querySelector('[data-ba-scroller]') || document.scrollingElement || document.documentElement;
+  const SKIP = new Set(['HTML', 'BODY', 'IFRAME', 'FRAME', 'CANVAS', 'EMBED', 'OBJECT', 'VIDEO']);
+  const FORM = 'input,textarea,select,[contenteditable=""],[contenteditable="true"]';
+  const big = innerWidth * innerHeight / 8;
+  const done = [];
+  for (const [off, items] of groups) {
+    if (off !== null && Math.round(s.scrollTop) !== off) s.scrollTo({top: off, behavior: 'instant'});
+    for (const [key, x, y, w, h] of items) {
+      let el = document.elementFromPoint(x, y);
+      while (el && el.shadowRoot) {                       // descendre dans les shadow DOM
+        const inner = el.shadowRoot.elementFromPoint(x, y);
+        if (!inner || inner === el) break;
+        el = inner;
+      }
+      if (el instanceof SVGElement && !(el instanceof SVGSVGElement)) el = el.closest('svg') || el;
+      if (!el || SKIP.has(el.tagName)) continue;          // iframe, canvas... : coordonnées seules
+      const r = el.getBoundingClientRect();
+      // conteneur géant (fond dessiné en CSS...) : sa position ne dit rien de la box
+      if (r.width * r.height > Math.max(40 * w * h, big) && !el.closest(FORM)) continue;
+      const text = norm(el.textContent);
+      A.set(key, {el, dx: x - r.left, dy: y - r.top, tag: el.tagName, text: text.length <= 200 ? text : ''});
+      done.push(key);
+    }
+  }
+  if (start !== null) s.scrollTo({top: start, behavior: 'instant'});
+  return done;
+}"""
+# Point à viser pour l'ancre `key` : [x, y, a défilé, recouvert] dans le viewport, ou null si le
+# nœud a disparu sans remplaçant unique (même balise, même texte). Fait défiler si le point est caché.
+_JS_ANCHOR_POINT = """(key) => {
+  const norm = t => (t || '').replace(/\\s+/g, ' ').trim();
+  const a = window.__baAnchors && window.__baAnchors.get(key);
+  if (!a) return null;
+  if (!a.el.isConnected) {                              // nœud recréé par le framework : on le retrouve
+    if (!a.text) return null;
+    const c = Array.from(document.getElementsByTagName(a.tag))
+      .filter(e => e.getClientRects().length && norm(e.textContent) === a.text);
+    if (c.length !== 1) return null;
+    a.el = c[0];
+  }
+  const el = a.el;
+  const point = () => {
+    const r = el.getBoundingClientRect();
+    if (r.width < 1 || r.height < 1) return null;
+    return [Math.min(Math.max(r.left + a.dx, r.left + 1), r.right - 1),
+            Math.min(Math.max(r.top + a.dy, r.top + 1), r.bottom - 1)];
+  };
+  let p = point();
+  if (!p) return null;
+  const s = document.querySelector('[data-ba-scroller]');
+  const area = () => {
+    if (!s) return [0, innerHeight];
+    const r = s.getBoundingClientRect();
+    return [Math.max(r.top, 0), Math.min(r.bottom, innerHeight)];
+  };
+  let [top, bottom] = area(), scrolled = false;
+  const hidden = () => p[1] < top + 10 || p[1] > bottom - 10 || p[0] < 0 || p[0] > innerWidth;
+  if (hidden()) {
+    el.scrollIntoView({block: 'center', inline: 'center', behavior: 'instant'});
+    p = point(); [top, bottom] = area(); scrolled = true;
+    if (p && hidden()) {                                // élément plus haut que l'écran : on centre le point
+      const d = p[1] - (top + bottom) / 2;
+      (s && s.contains(el) ? s : document.scrollingElement || document.documentElement)
+        .scrollBy({top: d, behavior: 'instant'});
+      p = point();
+    }
+    if (!p) return null;
+  }
+  let hit = document.elementFromPoint(p[0], p[1]);
+  while (hit && hit.shadowRoot) {
+    const inner = hit.shadowRoot.elementFromPoint(p[0], p[1]);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  let n = hit, mine = false;                            // le point tombe-t-il sur l'élément (ou un descendant) ?
+  while (n) { if (n === el) { mine = true; break; } n = n.parentNode || n.host; }
+  if (!mine && hit) mine = hit.contains(el);            // ancêtre transparent aux clics : le clic l'atteint
+  return [p[0], p[1], scrolled, !mine];
 }"""
 
 
@@ -888,7 +981,12 @@ class BrowserAgent:
         if self._obs_key is None or (full_page and not self._obs_key[0]):
             return False
         self._settle()
-        return self._obs_key[1] == self.fingerprint()
+        old, now = self._obs_key[1], self.fingerprint()
+        if self._obs_key[0] and not self.truncated:
+            # page entière analysée : un simple défilement ne change ni la liste ni les [id]
+            # (coordonnées de la page entière + ancres DOM) ; on ignore donc scrollTop
+            return old[:1] + old[2:] == now[:1] + now[2:]
+        return old == now
 
     def invalidate(self):
         """Oublie l'empreinte de la dernière observation (la prochaine refera une analyse)."""
@@ -948,6 +1046,7 @@ class BrowserAgent:
                 bbox=(p["box"][0], p["box"][1] + start, p["box"][2], p["box"][3] + start),
                 center=((p["box"][0] + p["box"][2]) // 2, (p["box"][1] + p["box"][3]) // 2 + start))
                 for i, p in enumerate(parsed)]
+            self._anchor([(None, [(e, p["box"]) for e, p in zip(elements, parsed)])])
             return self._stitch([(start, img, parsed)], elements, vw, origin=start), elements
 
         # Plusieurs écrans : on défile du haut vers le bas avec un recouvrement de 30 %.
@@ -979,6 +1078,7 @@ class BrowserAgent:
         elements: list[Element] = []
         first = tiles[0][2]
         fixed_els: list[Element] = []
+        src: dict[int, tuple] = {}                    # id(élément) -> (défilement de son écran, box viewport)
         last = len(tiles) - 1
         for idx, (off, _img, parsed) in enumerate(tiles):
             for p in parsed:
@@ -988,6 +1088,7 @@ class BrowserAgent:
                     el = Element(0, p["type"], p["content"], p["interactive"], p["box"],
                                  ((x1 + x2) // 2, (y1 + y2) // 2), fixed=True)
                     fixed_els.append(el)
+                    src[id(el)] = (tiles[0][0], p["box"])
                     continue
                 if idx > 0:
                     if outside:
@@ -996,10 +1097,11 @@ class BrowserAgent:
                                  and _near(q["box"], p["box"])), None)
                     if twin is not None:              # même position à l'écran à deux défilements : élément collé
                         if not any(f.bbox == twin["box"] and f.content == twin["content"] for f in fixed_els):
-                            fixed_els.append(Element(0, twin["type"], twin["content"], twin["interactive"],
-                                                     twin["box"], ((twin["box"][0] + twin["box"][2]) // 2,
-                                                                   (twin["box"][1] + twin["box"][3]) // 2),
-                                                     fixed=True))
+                            el = Element(0, twin["type"], twin["content"], twin["interactive"],
+                                         twin["box"], ((twin["box"][0] + twin["box"][2]) // 2,
+                                                       (twin["box"][1] + twin["box"][3]) // 2), fixed=True)
+                            fixed_els.append(el)
+                            src[id(el)] = (tiles[0][0], twin["box"])
                         continue
                 # éléments coupés par le bord d'un écran : l'écran voisin les montre en entier
                 if (idx > 0 and y1 <= top + 2) or (idx < last and y2 >= bottom - 2):
@@ -1009,8 +1111,10 @@ class BrowserAgent:
                         _norm(e.content) == _norm(p["content"]) and abs(e.center[1] - (box[1] + box[3]) // 2) < 15
                         and abs(e.center[0] - (box[0] + box[2]) // 2) < 15) for e in elements):
                     continue
-                elements.append(Element(0, p["type"], p["content"], p["interactive"], box,
-                                        ((box[0] + box[2]) // 2, (box[1] + box[3]) // 2)))
+                el = Element(0, p["type"], p["content"], p["interactive"], box,
+                             ((box[0] + box[2]) // 2, (box[1] + box[3]) // 2))
+                elements.append(el)
+                src[id(el)] = (off, p["box"])
         # un élément collé repéré à l'écran 0 ne doit pas aussi figurer comme élément normal
         fixed_boxes = [(f.content, f.bbox) for f in fixed_els]
         elements = [e for e in elements[:] if not any(
@@ -1019,7 +1123,35 @@ class BrowserAgent:
         elements = fixed_els + elements
         for i, e in enumerate(elements):
             e.id = i
+        groups: dict[int, list] = {}
+        for e in elements:
+            off, vbox = src[id(e)]
+            groups.setdefault(off, []).append((e, vbox))
+        self._anchor(sorted(groups.items()), start)
         return self._stitch(tiles, elements, vw), elements
+
+    def _anchor(self, groups, start: int | None = None):
+        """Ancre chaque élément au nœud DOM sous le centre de sa box (voir `_JS_ANCHOR_TAG`).
+
+        groups : [(défilement de l'écran où la box a été vue | None = position actuelle,
+                   [(Element, box dans le viewport), ...]), ...]. Les écrans sont revisités par un
+        défilement instantané (sans capture) puis la position `start` est restaurée.
+        Les éléments ancrés reçoivent `anchor` ; les autres gardent leurs seules coordonnées.
+        """
+        gen = self.step + 1                           # les ancres d'une observation périmée ne servent plus
+        payload = [[off, [[f"{gen}:{e.id}", (b[0] + b[2]) / 2, (b[1] + b[3]) / 2,
+                           max(b[2] - b[0], 1), max(b[3] - b[1], 1)] for e, b in items]]
+                   for off, items in groups]
+        try:
+            done = set(self._evaluate_stable(_JS_ANCHOR_TAG, {"groups": payload, "start": start}))
+        except Exception as exc:
+            print(f"[observe] ancres DOM indisponibles ({exc}) : coordonnées seules")
+            return
+        for _off, items in groups:
+            for e, _b in items:
+                key = f"{gen}:{e.id}"
+                if key in done:
+                    e.anchor = key
 
     @staticmethod
     def _stitch(tiles, elements: list[Element], vw: int, origin: int = 0) -> Image.Image:
@@ -1222,6 +1354,29 @@ class BrowserAgent:
                              f"({len(self.elements)} éléments connus)")
         return self.elements[element_id]
 
+    def _point(self, el: Element) -> tuple:
+        """Point (x, y) du viewport où viser `el`, et vrai s'il semble recouvert par autre chose.
+
+        Utilise l'ancre DOM si elle existe : la position est relue dans la page au moment même
+        (défilement, décalages de mise en page et nœud recréé à l'identique sont gérés).
+        Sinon, ou si le nœud a disparu, retombe sur les coordonnées de la capture (`_reveal`).
+        """
+        if el.anchor:
+            try:
+                r = self._page.evaluate(_JS_ANCHOR_POINT, el.anchor)
+                if r and r[2]:                        # on a défilé : laisser peindre puis relire
+                    self._wait_paint(0.1)
+                    r = self._page.evaluate(_JS_ANCHOR_POINT, el.anchor) or r
+            except Exception:
+                r = None
+            if r:
+                return (int(round(r[0])), int(round(r[1]))), bool(r[3])
+        return self._reveal(el), False
+
+    @staticmethod
+    def _covered_note(covered: bool) -> str:
+        return " (attention : un autre élément le recouvre, popup ?)" if covered else ""
+
     def _reveal(self, el: Element) -> tuple:
         """Fait défiler jusqu'à ce que `el` soit visible ; renvoie son centre (x, y) dans le viewport."""
         if el.fixed:
@@ -1237,8 +1392,9 @@ class BrowserAgent:
     def click(self, element_id: "int | Element", double: bool = False) -> str:
         """Clique au centre de l'élément `element_id` (id ou `Element`, double-clic si `double`)."""
         el = self._element(element_id)
-        self.click_xy(*self._reveal(el), double=double)
-        return f"Clic sur [{el.id}]"
+        (x, y), covered = self._point(el)
+        self.click_xy(x, y, double=double)
+        return f"Clic sur [{el.id}]" + self._covered_note(covered)
 
     def click_xy(self, x: int, y: int, double: bool = False) -> str:
         """Clique aux coordonnées (x, y) de la page, en pixels CSS (double-clic si `double`)."""
@@ -1248,8 +1404,9 @@ class BrowserAgent:
     def hover(self, element_id: int) -> str:
         """Déplace la souris au centre de l'élément `element_id` sans cliquer."""
         el = self._element(element_id)
-        self._page.mouse.move(*self._reveal(el))
-        return f"Survol de [{el.id}]"
+        (x, y), covered = self._point(el)
+        self._page.mouse.move(x, y)
+        return f"Survol de [{el.id}]" + self._covered_note(covered)
 
     def type_text(self, text: str, element_id: int | None = None, clear: bool = False,
                   submit: bool = False, delay_ms: int = 40) -> str:

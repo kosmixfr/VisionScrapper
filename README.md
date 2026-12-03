@@ -188,6 +188,20 @@ Dans `~/.config/opencode/opencode.json` :
 
 Variables : `BROWSER*` (voir [Navigateur](#navigateur)), `MCP_HEADLESS=1` (sans fenêtre, défaut 0), `MCP_WINDOW=1280x800`, `MCP_LOCALE=fr-FR`, `MCP_IMAGE_MAX=1600` (hauteur max des images renvoyées).
 
+## 7. Documents de l'ENT CESI
+
+`cesi_scraper.py` se connecte à ent.cesi.fr avec `BrowserAgent`, parcourt le site et télécharge les documents (dossiers de synthèse, plannings, règlements, chartes…). Il pilote la page par le DOM : OmniParser et ses modèles ne sont pas chargés.
+
+Ajouter `CESI_EMAIL` et `CESI_PASSWORD` dans `.env`, puis :
+
+```bash
+python cesi_scraper.py              # résultat dans out/cesi/{notes,documents}/
+python cesi_scraper.py --visible    # avec fenêtre
+python cesi_scraper.py --out ~/Documents/cesi --max-pages 200
+```
+
+Relancer le script ne réécrit que les fichiers nouveaux ou modifiés. Moodle (moodle.cesi.fr) n'est pas parcouru.
+
 ## Dépannage
 
 - **`ModuleNotFoundError: util`** : le dossier `OmniParser/` est absent ou mal placé (doit être à côté de `browser_agent.py`).

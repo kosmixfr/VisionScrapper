@@ -140,8 +140,9 @@ Prépare l'agent sans lancer le navigateur (voir `start`).
 
 - **`observe(full_page=False, **describe_opts) -> str`** : capture la page, détecte les éléments et renvoie une description texte pour l'IA (via `describe(**describe_opts)`).
   - Par défaut, n'analyse que l'écran visible. `full_page=True` défile de haut en bas (fenêtre ou conteneur interne) et analyse chaque écran ; les éléments hors cadre sont donc listés, avec des coordonnées de page entière (max `MAX_TILES` écrans, 15 par défaut, variable d'environnement).
-  - Mémorise une empreinte de la page (`fingerprint()` : URL, défilement, DOM, texte visible, champs) ; `unchanged(full_page=False)` dit sans capture ni OCR si cette observation est encore valable, `invalidate()` l'oublie (fait par `goto`, `back`, `reload`).
+  - Mémorise une empreinte de la page (`fingerprint()` : URL, défilement, DOM, texte visible, champs) ; `unchanged(full_page=False)` dit sans capture ni OCR si cette observation est encore valable (après une analyse complète de la page, un simple défilement ne l'invalide pas), `invalidate()` l'oublie (fait par `goto`, `back`, `reload`).
   - `click`, `hover` et `type_text` défilent automatiquement jusqu'à l'élément ; les éléments collés à l'écran (en-tête fixe) sont repérés (`Element.fixed`).
+  - Ancres DOM : chaque box est reliée au nœud qu'elle recouvre (`Element.anchor`, via `elementFromPoint`). `click`, `hover` et `type_text` relisent la position réelle de ce nœud au moment d'agir : un défilement, un décalage de mise en page ou un nœud recréé à l'identique (même balise, même texte) ne faussent plus le clic, sans nouvelle observation. Si le point visé est recouvert (popup), le message de retour le signale. Sans ancre (iframe, canvas, grand conteneur) ou si le nœud a disparu, les coordonnées de la capture sont utilisées.
   - Attend le chargement de la page (`_settle`).
   - Remplace `self.elements`. Les numéros `[id]` ne sont valides que jusqu'à la prochaine observation.
   - Incrémente `self.step`.
