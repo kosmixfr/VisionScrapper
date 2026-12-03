@@ -33,28 +33,10 @@ import urllib.request
 from browser_agent import BrowserAgent  # charge aussi le .env
 from decider import JevError, build_questions, decide
 
-MIN_CONF       confiance minimale de l'action (défaut 0.5) ; en dessous : on patiente
-  TEXT_MODEL_URL, TEXT_MODEL_KEY, TEXT_MODEL   LLM optionnel (API chat/completions) pour le texte libre
-"""
-from __future__ import annotations
-
-import argparse
-import json
-import os
-import re
-import sys
-import time
-import urllib.error
-import urllib.request
-
-from browser_agent import BrowserAgent  # charge aussi le .env
-from decider import JevError, build_questions, decide
-
-API_URL = "https://api.typesafe.ai/v1/systemone"
-MODEL = os.environ.get("JEV_MODEL", "jev-latest")
 MIN_CONF = float(os.environ.get("JEV_MIN_CONF", "0.5"))
 MAX_TARGETS = 255          # cardinalité maximale d'une question `choice`
 MAX_STATE_CHARS = 60_000   # ~15k tokens ; limite de l'API : 32k tokens par question
+
 
 # --------------------------------------------------------------------------- texte à saisir
 def quoted_texts(instruction: str) -> list[str]:

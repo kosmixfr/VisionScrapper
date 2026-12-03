@@ -23,8 +23,25 @@ import re
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 DEFAULT_URL = "https://api.typesafe.ai/v1/systemone"
+
+
+def _load_dotenv(path: Path = Path(__file__).resolve().parent / ".env"):
+    """Charge CLE=valeur du .env sans écraser les variables déjà définies dans le shell."""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, _, v = line.partition("=")
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+_load_dotenv()
 
 ACTIONS = {
     "CLICK": "Cliquer sur un élément de la page",
