@@ -196,9 +196,7 @@ def run(instruction: str, url: str, max_steps: int = 20, headless: bool = False,
                 with timed(f"[{step}] observe() complet"):
                     page = agent.observe(max_elements=MAX_TARGETS + 5, max_chars=MAX_STATE_CHARS)
             listed = agent.listed_elements()
-            # cibles de clic : les éléments interactifs puis les textes (un texte est cliquable aussi)
-            interactive = ([e for e in listed if e.interactive]
-                           + [e for e in listed if not e.interactive and len((e.content or "").strip()) > 1])[:MAX_TARGETS]
+            interactive = [e for e in listed if e.interactive][:MAX_TARGETS]
             targets = describe_targets(listed, interactive, clicked)
             cur_url = agent.page.url
             if data and cur_url != planned_url:      # nouvelle page : on demande d'abord quelles données y saisir

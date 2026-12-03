@@ -45,7 +45,7 @@ def _load_dotenv(path: Path = Path(__file__).resolve().parent / ".env"):
 _load_dotenv()
 
 ACTIONS = {
-    "CLICK": "Cliquer sur un élément de la page (bouton, lien, icône ou simple texte)",
+    "CLICK": "Cliquer sur un élément de la page",
     "TYPE": "Saisir du texte dans un champ de la page",
     "PRESS_ENTER": "Appuyer sur Entrée (valider un champ déjà rempli)",
     "SCROLL_DOWN": "Faire défiler vers le bas pour voir la suite de la page",
@@ -221,8 +221,7 @@ def build_questions(targets: dict[str, str], texts: list[str]) -> dict:
         "criteria": ACTIONS}}
     if targets:
         q["click_target"] = {"type": "choice",
-                             "instructions": "Si l'action est CLICK : quel élément cliquer pour avancer vers l'objectif "
-                                         "(bouton, lien, icône, mais aussi un simple texte visible : un texte est cliquable)",
+                             "instructions": "Si l'action est CLICK : quel élément cliquer pour avancer vers l'objectif",
                              "criteria": targets}
         q["type_target"] = {"type": "choice",
                             "instructions": "Si l'action est TYPE : dans quel champ de saisie écrire",
