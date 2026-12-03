@@ -29,6 +29,7 @@ import os
 import re
 import sys
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -162,12 +163,26 @@ def run_plan_step(agent: BrowserAgent, st: dict) -> str:
 
 
 # --------------------------------------------------------------------------- boucle
-def run(instruction: str, url: str, max_steps: int = 20, headless: bool = False, send_image: bool = False) -> bool:
+class _KeepOpenAgent(BrowserAgent):
+    """Laisse le navigateur ouvert à la fin de Jev jusqu'à ce que l'utilisateur appuie sur Entrée."""
+    def __exit__(self, *exc):
+        if exc[0] is None and sys.stdin.isatty():
+            try:
+                input("\nJev a terminé : navigateur laissé ouvert. Entrée pour le fermer... ")
+            except (EOFError, KeyboardInterrupt):
+                pass
+        return super().__exit__(*exc)
+
+
+def run(instruction: str, url: str, max_steps: int = 20, headless: bool = False, send_image: bool = False,
+        keep_open: bool = True) -> bool:
     history: list[str] = []
     clicked: dict[int, int] = {}
+    guard_used = False
     texts = quoted_texts(instruction)
     t_run = time.perf_counter()
-    with BrowserAgent(headless=headless) as agent:
+    cls = _KeepOpenAgent if keep_open and not headless else BrowserAgent
+    with cls(headless=headless) as agent:
         print(agent.goto(url))
         page, low_conf = "", 0
         data = load_data()
@@ -196,7 +211,7 @@ def run(instruction: str, url: str, max_steps: int = 20, headless: bool = False,
                 with timed(f"[{step}] observe() complet"):
                     page = agent.observe(max_elements=MAX_TARGETS + 5, max_chars=MAX_STATE_CHARS)
             listed = agent.listed_elements()
-            interactive = [e for e in listed if e.interactive][:MAX_TARGETS]
+            interactive = [e for e in listed if e.interactive or action_text(e, instruction)][:MAX_TARGETS]
             targets = describe_targets(listed, interactive, clicked)
             cur_url = agent.page.url
             if data and cur_url != planned_url:      # nouvelle page : on demande d'abord quelles données y saisir
@@ -240,6 +255,14 @@ def run(instruction: str, url: str, max_steps: int = 20, headless: bool = False,
             low_conf = 0
 
             if act == "DONE":
+                eid_last = pending_last_step(instruction, listed, targets, clicked)
+                if eid_last is not None and not guard_used:     # une seule fois : pas de boucle
+                    guard_used = True
+                    print(f"[garde] DONE refusé : la dernière étape est encore un élément cliquable [{eid_last}]")
+                    ans["action"] = {"choice": "CLICK", "confidence": 1.0}
+                    ans["click_target"] = {"choice": str(eid_last), "confidence": 1.0}
+                    act = "CLICK"
+            if act == "DONE":
                 print("Objectif atteint.\n" + page)
                 return True
             if act == "BLOCKED":
@@ -261,6 +284,52 @@ def run(instruction: str, url: str, max_steps: int = 20, headless: bool = False,
                   f"(total {time.perf_counter() - t_run:.1f}s)")
     print("Nombre maximal d'étapes atteint.")
     return False
+
+
+# Verbes d'action : un texte court qui commence par l'un d'eux est un bouton/lien probable (bannière image, etc.)
+_ACTION_RE = re.compile(
+    r"^(accéder|acceder|se connecter|connexion|login|log in|sign in|s'identifier|continuer|valider|"
+    r"suivant|commencer|démarrer|rechercher|télécharger|envoyer|ouvrir|voir|découvrir|s'inscrire|"
+    r"access|continue|submit|start|download|open)\b", re.I)
+
+
+def _words(s: str) -> set[str]:
+    return {w for w in re.findall(r"\w{4,}", s.lower())}
+
+
+def action_text(e, instruction: str) -> bool:
+    """Texte non interactif qu'on autorise à cliquer : court et (formulé comme une action, ou fortement
+    présent dans l'instruction : texte entre guillemets, ou la majorité de ses mots)."""
+    if e.interactive or not e.content:
+        return False
+    t = " ".join(e.content.split())
+    if not (3 <= len(t) <= 40):
+        return False
+    if _ACTION_RE.match(t):
+        return True
+    tl = t.lower()
+    if any(q.lower() == tl or (len(q) > 3 and q.lower() in tl) for q in quoted_texts(instruction)):
+        return True
+    w = _words(t)
+    return len(w) >= 2 and len(w & _words(instruction)) / len(w) >= 0.75
+
+
+def _plain(s: str) -> str:
+    s = "".join(c for c in unicodedata.normalize("NFD", s.lower()) if not unicodedata.combining(c))
+    return " ".join(re.sub(r"[^a-z0-9 ]+", " ", s).split())
+
+
+def pending_last_step(instruction: str, listed, targets: dict, clicked: dict) -> int | None:
+    """Dernière étape de l'instruction (après le dernier « => ») : si un élément cliquable de la page porte ce
+    libellé et n'a pas encore été cliqué, Jev ne peut pas conclure DONE (un simple texte/ancre du même nom
+    ne compte pas : il faut cliquer le vrai bouton)."""
+    last = _plain(instruction.split("=>")[-1] or "")
+    if not last or "=>" not in instruction:
+        return None
+    for e in listed:
+        if e.interactive and str(e.id) in targets and not clicked.get(e.id) and last in (_plain(e.content or "") or ""):
+            return e.id
+    return None
 
 
 _JUNK = re.compile(r"^[MmLlHhVvCcSsQqTtAaZz0-9 ,.\-]+$")     # chemin SVG / texte sans mot
@@ -319,10 +388,11 @@ def main():
     p.add_argument("--headless", action="store_true")
     p.add_argument("--send-image", action="store_true",
                    help="joint la capture annotée de la page à chaque décision (modèle vision requis)")
+    p.add_argument("--close", action="store_true", help="ferme le navigateur dès la fin (sinon il reste ouvert)")
     a = p.parse_args()
     cost_begin()
     try:
-        ok = run(a.instruction, a.url, a.max_steps, a.headless, a.send_image)
+        ok = run(a.instruction, a.url, a.max_steps, a.headless, a.send_image, keep_open=not a.close)
     except JevError as e:
         if (c := cost_report()):
             print(c)

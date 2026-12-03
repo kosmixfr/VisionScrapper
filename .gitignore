@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+*.jsonl
 
 # Python : bytecode et caches
 __pycache__/
