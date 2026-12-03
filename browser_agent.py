@@ -15,6 +15,7 @@ import inspect
 import io
 import unicodedata
 import os
+import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -23,6 +24,48 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+
+# --------------------------------------------------------------------------- chronométrage
+# TIMING=0 : aucune ligne `[timing]` ; 1 (défaut) : l'essentiel ; 2 : tout le détail (OmniParser, clics...)
+_T0 = time.perf_counter()
+# libellés détaillés (affichés seulement avec TIMING=2)
+_DETAIL = ("OmniParser : import", "OmniParser : chargement YOLO", "OmniParser : chargement Florence",
+           "OmniParser : init OCR", "OmniParser : warmup", "OmniParser : attente", "parse", "Florence-2",
+           "capture", "analyse d'un écran", "click [", "type_text", "scroll", "_settle", "_scan", "fingerprint",
+           "navigateur : fermeture")
+_DETAIL_RE = re.compile(r"\[\d+\] (unchanged|construction|observe)")
+
+
+def _timing_level() -> int:
+    try:
+        return int(os.environ.get("TIMING", "1"))
+    except ValueError:
+        return 1
+
+
+def tlog(msg: str, level: int = 1):
+    if _timing_level() >= level:
+        print(f"[timing] {msg}", flush=True)
+
+
+@contextlib.contextmanager
+def timed(label: str, min_s: float = 0.0):
+    """Affiche `[timing] label : X.XXs` à la sortie du bloc (même en cas d'erreur)."""
+    t = time.perf_counter()
+    try:
+        yield
+    finally:
+        dt = time.perf_counter() - t
+        if dt >= min_s:
+            level = 2 if label.startswith(_DETAIL) or _DETAIL_RE.match(label) else 1
+            tlog(f"{label} : {dt:.2f}s (t+{time.perf_counter() - _T0:.1f}s)", level)
+
+
+def _timed_call(label: str, fn, *args, **kwargs):
+    with timed(label):
+        return fn(*args, **kwargs)
+
 
 ROOT = Path(__file__).resolve().parent
 OMNI = ROOT / "OmniParser"
@@ -122,9 +165,11 @@ class ScreenParser:
         box_threshold : seuil de confiance minimal des boîtes détectées.
         iou_threshold : seuil de chevauchement (IoU) pour fusionner les boîtes.
         """
+        t_init = time.perf_counter()
         sys.path.insert(0, str(OMNI))
-        import torch
-        with contextlib.redirect_stdout(io.StringIO()):
+        with timed("OmniParser : import torch"):
+            import torch
+        with timed("OmniParser : import util.utils"), contextlib.redirect_stdout(io.StringIO()):
             from util import utils as omni
         self._omni = omni
         self._torch = torch
@@ -136,11 +181,12 @@ class ScreenParser:
         # Les trois chargements sont indépendants : en parallèle, le démarrage prend le temps du
         # plus long au lieu de la somme (lecture des poids sur disque, init CUDA, init OCR)
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix="omniparser-init") as pool:
-            yolo = pool.submit(omni.get_yolo_model, device=self.device)
-            caption = pool.submit(omni.get_caption_model_processor, "florence2",
-                                  str(OMNI / "weights/icon_caption_florence"), device=self.device)
+            yolo = pool.submit(_timed_call, "OmniParser : chargement YOLO", omni.get_yolo_model, device=self.device)
+            caption = pool.submit(_timed_call, "OmniParser : chargement Florence-2", omni.get_caption_model_processor,
+                                  "florence2", str(OMNI / "weights/icon_caption_florence"), device=self.device)
             # créé ici (et non au premier parse) pour que tout le coût soit au démarrage
-            ocr = pool.submit(omni.get_paddle_ocr if OCR_ENGINE == "paddleocr" else omni.get_easyocr_reader)
+            ocr = pool.submit(_timed_call, f"OmniParser : init OCR ({OCR_ENGINE})",
+                              omni.get_paddle_ocr if OCR_ENGINE == "paddleocr" else omni.get_easyocr_reader)
             self.yolo, self.caption, _ = yolo.result(), caption.result(), ocr.result()
         self.box_threshold = box_threshold
         self.iou_threshold = iou_threshold
@@ -154,6 +200,7 @@ class ScreenParser:
         self._captions: dict[bytes, str] = {}
         # idem pour la reconnaissance PaddleOCR (texte, score) de chaque vignette de ligne
         self._texts: dict[bytes, tuple] = {}
+        tlog(f"OmniParser : ScreenParser() prêt en {time.perf_counter() - t_init:.2f}s", 2)
 
     # ---- étapes
     def _cached(self, cache: dict, keys: list, compute) -> list:
@@ -224,6 +271,10 @@ class ScreenParser:
 
     def _caption_batch(self, crops: list) -> list[str]:
         """Florence-2 sur des vignettes 64×64 (sans cache), par lots de 64. À appeler dans `_gpu_pool`."""
+        with timed(f"Florence-2 : lot de {len(crops)} vignettes"):
+            return self._caption_batch_run(crops)
+
+    def _caption_batch_run(self, crops: list) -> list[str]:
         model, processor = self.caption["model"], self.caption["processor"]
         images = [Image.fromarray(c) for c in crops]
         texts = []
@@ -247,17 +298,23 @@ class ScreenParser:
     def warmup(self):
         """Premier passage à vide de chaque modèle (init CUDA/cuDNN, compilation des kernels), sinon
         payé par la première vraie analyse (plusieurs secondes)."""
+        with timed("OmniParser : warmup total"):
+            self._warmup()
+
+    def _warmup(self):
         # Une image avec du texte et un « bouton » : PaddleOCR renvoie None sur une image vide
         warm = Image.new("RGB", (1280, 800), "white")
         draw = ImageDraw.Draw(warm)
         draw.text((40, 40), "Échauffement OmniParser", fill="black")
         draw.rounded_rectangle((40, 100, 200, 140), radius=8, fill=(30, 110, 230))
-        self.parse_elements(warm)
+        with timed("OmniParser : warmup parse (OCR+YOLO)"):
+            self.parse_elements(warm)
         # Florence, dans son thread, pour chaque taille de lot possible
         rng = np.random.default_rng(0)
         for size in self._CAPTION_BUCKETS:
-            self._gpu_pool.submit(self._caption_batch, [rng.integers(0, 255, (64, 64, 3), dtype=np.uint8)
-                                                        for _ in range(size)]).result()
+            with timed(f"OmniParser : warmup Florence lot {size}"):
+                self._gpu_pool.submit(self._caption_batch, [rng.integers(0, 255, (64, 64, 3), dtype=np.uint8)
+                                                            for _ in range(size)]).result()
         self._texts.clear()
         self._captions.clear()
 
@@ -270,9 +327,13 @@ class ScreenParser:
         image = image.convert("RGB")
         w, h = image.size
         arr = np.asarray(image)
-        yolo = self._gpu_pool.submit(self._detect, image)
-        text, ocr_bbox = self._ocr(arr)
+        t0 = time.perf_counter()
+        yolo = self._gpu_pool.submit(_timed_call, "parse : YOLO", self._detect, image)
+        with timed("parse : OCR"):
+            text, ocr_bbox = self._ocr(arr)
+        t_ocr = time.perf_counter()
         icons = yolo.result()
+        t_yolo_wait = time.perf_counter() - t_ocr
 
         area = lambda b: int(b[2] * w) - int(b[0] * w) > 0 and int(b[3] * h) - int(b[1] * h) > 0
         ocr_elems = [{"type": "text", "bbox": [b[0] / w, b[1] / h, b[2] / w, b[3] / h], "interactivity": False,
@@ -287,8 +348,12 @@ class ScreenParser:
                   for p in parsed]
         parsed.sort(key=lambda e: e["content"] is None)       # icônes sans texte à la fin, comme OmniParser
         todo = [e for e in parsed if e["content"] is None]
-        for e, caption in zip(todo, self._describe_icons(arr, [e["bbox"] for e in todo])):
+        with timed(f"parse : description de {len(todo)} icônes (Florence-2, cache {len(self._captions)})"):
+            captions = self._describe_icons(arr, [e["bbox"] for e in todo])
+        for e, caption in zip(todo, captions):
             e["content"] = caption
+        tlog(f"parse_elements : {len(parsed)} éléments en {time.perf_counter() - t0:.2f}s "
+             f"(attente YOLO après OCR {t_yolo_wait:.2f}s)", 2)
         return parsed
 
     def parse(self, image: Image.Image):
@@ -549,8 +614,9 @@ def _similarity(query: str, content: str) -> float:
 def _load_parser_warm() -> ScreenParser:
     """Charge OmniParser puis fait un premier passage à vide : le premier passage réel est sinon
     plusieurs secondes plus lent (initialisation CUDA/cuDNN, compilation des kernels)."""
-    parser = ScreenParser()
-    parser.warmup()
+    with timed("OmniParser : chargement complet (modèles + warmup)"):
+        parser = ScreenParser()
+        parser.warmup()
     return parser
 
 
@@ -766,16 +832,23 @@ class BrowserAgent:
         # Viewport fixe : sinon un WM en tuiles (Wayland) peut réduire la fenêtre et donc la page
         w, h = self.opts["window"]
         try:
-            if self.kind == "camoufox":
-                self._start_camoufox(w, h)
-            else:
-                self._start_chromium(w, h)
+            with timed(f"navigateur : lancement ({self.kind})"):
+                if self.kind == "camoufox":
+                    self._start_camoufox(w, h)
+                else:
+                    self._start_chromium(w, h)
         except BaseException:
             self.close()
             raise
         self._watch_activity(self._page)
+        self._new_tabs: list = []
+        if self.context is not None:
+            self.context.on("page", lambda pg: self._new_tabs.append(pg))
         if self.log_dir:
             self.log_dir.mkdir(parents=True, exist_ok=True)
+            for f in self.log_dir.glob("step_*.png"):      # nouvelle session : on repart d'un dossier vide
+                with contextlib.suppress(OSError):
+                    f.unlink()
         return self
 
     def _start_camoufox(self, w: int, h: int):
@@ -815,6 +888,7 @@ class BrowserAgent:
         args = [
             f"--lang={locale}",
             f"--window-size={w + 16},{h + 140}",      # fenêtre ajustée au viewport (+ barres)
+            "--no-first-run", "--no-default-browser-check", "--hide-crash-restore-bubble",
         ]
         opts = dict(executable_path=exe, headless=self.opts["headless"], locale=locale,
                     viewport={"width": w, "height": h}, args=args,
@@ -828,8 +902,45 @@ class BrowserAgent:
             self.context = self.browser.new_context(
                 locale=locale, viewport={"width": w, "height": h}, accept_downloads=True)
         # le contexte persistant ouvre déjà un onglet vide : on le réutilise
+        if not self.context.pages:
+            time.sleep(0.5)
         self._page = self.context.pages[0] if self.context.pages else self.context.new_page()
+        with timed("navigateur : fermeture des onglets parasites"):
+            self._close_extra_tabs()
         print(f"[browser] {exe or 'Chromium de Patchright'} (profil : {self.profile_dir or 'temporaire'})")
+
+    def _follow_tabs(self) -> None:
+        """Suit le dernier onglet ouvert (clic sur un lien target=_blank, window.open) et revient à
+        l'onglet précédent quand l'onglet courant se ferme tout seul (popup de connexion, etc.)."""
+        if self.context is None or self._page is None:
+            return
+        tabs, self._new_tabs[:] = [t for t in self._new_tabs if not t.is_closed()], []
+        target = tabs[-1] if tabs else None
+        if target is None and self._page.is_closed():
+            alive = [p for p in self.context.pages if not p.is_closed()]
+            target = alive[-1] if alive else None
+        if target is None or target is self._page:
+            return
+        print(f"[onglet] bascule vers {target.url or 'nouvel onglet'}")
+        self._page = target
+        with contextlib.suppress(Exception):
+            target.wait_for_load_state("domcontentloaded", timeout=8000)
+        with contextlib.suppress(Exception):
+            target.bring_to_front()
+        self._watch_activity(target)
+        self.invalidate()
+
+    def _close_extra_tabs(self, settle_s: float = 1.5):
+        """Ferme les onglets ouverts au démarrage (restauration de session, Rewards, accueil de Brave...)."""
+        deadline = time.monotonic() + settle_s
+        while True:
+            for pg in list(self.context.pages):
+                if pg is not self._page:
+                    with contextlib.suppress(Exception):
+                        pg.close()
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.3)
 
     @staticmethod
     def _user_browser_endpoint(exe: str | None, root: Path, wait_s: float = 30.0) -> str:
@@ -891,7 +1002,8 @@ class BrowserAgent:
         """Parseur OmniParser, chargé paresseusement à la première utilisation."""
         if self._parser is None:          # chargé une seule fois (préchargé par start() si possible)
             if self._parser_future is not None:
-                self._parser = self._parser_future.result()
+                with timed("OmniParser : attente du chargement en arrière-plan"):
+                    self._parser = self._parser_future.result()
             else:
                 self._parser = _load_parser_warm()
         return self._parser
@@ -928,7 +1040,8 @@ class BrowserAgent:
     # ---- perception
     def screenshot(self, path: str | Path | None = None) -> Image.Image:
         """Capture la page courante en image PIL ; l'enregistre dans `path` si fourni."""
-        img = Image.open(io.BytesIO(self._page.screenshot()))
+        with timed("capture d'écran"):
+            img = Image.open(io.BytesIO(self._page.screenshot()))
         if path:
             img.save(path)
         return img
@@ -954,7 +1067,9 @@ class BrowserAgent:
         t0 = time.perf_counter()
         caller = inspect.currentframe().f_back
         where = f"{Path(caller.f_code.co_filename).name}:{caller.f_lineno} ({caller.f_code.co_name})"
+        self._follow_tabs()
         self._settle()
+        self._follow_tabs()
         t_settled = time.perf_counter()
         annotated, self.elements = self._scan(full_page)
         self.full_page = full_page and not self.modal
@@ -973,7 +1088,8 @@ class BrowserAgent:
 
     def fingerprint(self) -> tuple:
         """Empreinte de l'état affiché (URL, défilement, DOM, texte visible, champs) ; pas de capture."""
-        return tuple(self._evaluate_stable(_JS_FINGERPRINT))
+        with timed("fingerprint", min_s=0.05):
+            return tuple(self._evaluate_stable(_JS_FINGERPRINT))
 
     def unchanged(self, full_page: bool = False) -> bool:
         """Vrai si la dernière observation est encore valable : page stable et identique, et analyse
@@ -1019,7 +1135,9 @@ class BrowserAgent:
 
     def _parse_tile(self, img: Image.Image, vw: int, vh: int):
         """Analyse une capture ; renvoie (None, liste de dicts avec `box` en pixels du viewport)."""
-        parsed = self.parser.parse_elements(img)
+        parser = self.parser
+        with timed("analyse d'un écran (parse_elements)"):
+            parsed = parser.parse_elements(img)
         out = []
         for el in parsed:
             x1, y1, x2, y2 = el["bbox"]
@@ -1031,7 +1149,8 @@ class BrowserAgent:
     def _scan(self, full_page: bool):
         """Analyse la page (un écran ou toute la hauteur) ; renvoie (image annotée, éléments)."""
         vw, vh = self._viewport()
-        self._evaluate_stable(_JS_FIND_SCROLLER)
+        with timed("_scan : détection du conteneur défilant"):
+            self._evaluate_stable(_JS_FIND_SCROLLER)
         start, total, top, bottom = self._scroll_info()
         view_h = max(bottom - top, 1)
         self.page_height, self.truncated = max(total, vh), False
@@ -1326,13 +1445,15 @@ class BrowserAgent:
         if "://" not in url:
             url = "https://" + url
         self.invalidate()
-        self._page.goto(url, wait_until="domcontentloaded")
+        with timed(f"goto {url[:60]}"):
+            self._page.goto(url, wait_until="domcontentloaded")
         return f"Page ouverte : {self._page.url}"
 
     def back(self) -> str:
         """Revient à la page précédente dans l'historique."""
         self.invalidate()
-        self._page.go_back(wait_until="domcontentloaded")
+        with timed("back"):
+            self._page.go_back(wait_until="domcontentloaded")
         return f"Retour : {self._page.url}"
 
     def reload(self) -> str:
@@ -1393,8 +1514,10 @@ class BrowserAgent:
     def click(self, element_id: "int | Element", double: bool = False) -> str:
         """Clique au centre de l'élément `element_id` (id ou `Element`, double-clic si `double`)."""
         el = self._element(element_id)
-        (x, y), covered = self._point(el)
-        self.click_xy(x, y, double=double)
+        with timed(f"click [{el.id}] : positionnement"):
+            (x, y), covered = self._point(el)
+        with timed(f"click [{el.id}] : souris"):
+            self.click_xy(x, y, double=double)
         return f"Clic sur [{el.id}]" + self._covered_note(covered)
 
     def click_xy(self, x: int, y: int, double: bool = False) -> str:
@@ -1423,7 +1546,8 @@ class BrowserAgent:
         if clear:
             self._page.keyboard.press("Control+A")
             self._page.keyboard.press("Backspace")
-        self._page.keyboard.type(text, delay=delay_ms)
+        with timed(f"type_text : {len(text)} caractères"):
+            self._page.keyboard.type(text, delay=delay_ms)
         if submit:
             self._page.keyboard.press("Enter")
         where = f" dans [{element_id}]" if element_id is not None else ""
@@ -1458,8 +1582,9 @@ class BrowserAgent:
         dx = {"right": amount, "left": -amount}.get(direction, 0)
         self._settle()
         vw, vh = self._viewport()
-        self._page.mouse.move(vw // 2, vh // 2)
-        self._page.mouse.wheel(dx, dy)
+        with timed(f"scroll {direction}"):
+            self._page.mouse.move(vw // 2, vh // 2)
+            self._page.mouse.wheel(dx, dy)
         return f"Défilement {direction} de {amount}px"
 
     def wait(self, seconds: float = 1.0) -> str:
@@ -1500,6 +1625,10 @@ class BrowserAgent:
         page.on("requestfailed", ended)
 
     def _settle(self, timeout_ms: int = 5000):
+        with timed("_settle (attente page stable)", min_s=0.05):
+            self._settle_run(timeout_ms)
+
+    def _settle_run(self, timeout_ms: int = 5000):
         """Laisse à une éventuelle navigation le temps de démarrer, attend `load`, puis attend que
         la page soit stable : DOM inchangé et aucune requête utile depuis SETTLE_QUIET_MS, images
         visibles chargées. Borné à SETTLE_IDLE_MS.
